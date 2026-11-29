@@ -28,32 +28,42 @@ import (
 // those numbers are context, never a rule.
 
 const (
-	reviewOff     = "off"
-	reviewShadow  = "shadow"
-	reviewEnforce = "enforce"
+	reviewOff      = "off"
+	reviewShadow   = "shadow"
+	reviewWeighted = "weighted"
+	reviewEnforce  = "enforce"
+
+	weightedRejectMinConfidence  = 80
+	weightedExitMinConfidence    = 85
+	weightedTightStopATRMultiple = 2.0
 )
 
-const dailyReviewSystemPrompt = `You are the event-risk reviewer for a rule-based crypto trend-following system (Binance USDT-M perpetuals, long only).
+const dailyReviewSystemPrompt = `You are the sentiment and event-risk reviewer for a rule-based crypto trend-following system (Binance USDT-M perpetuals, long only).
 
-How the system trades: at each daily close it buys coins whose close beats the highest close of the prior 20 days and sits above the 50-day EMA. The stop sits 3 daily ATRs below and trails the best daily close; there is no profit target; positions are closed after 60 days. Macro BTC bear-market throttling (smaller risk and fewer slots when BTC is below its EMA50) is ALREADY enforced by the rules in code. Expect a win rate near 33-40%: most trades lose a little and the profit comes from a few large trends. A breakout that has already risen IS the signal — never reject it for being "already up", "overbought", or for high funding alone. In this system's history the biggest winners often entered with funding in the top 10% of its own history: leverage joining a trend is often fuel, not a warning.
+How the system trades: at each daily close it buys coins whose close beats the highest close of the prior 20 days and sits above the 50-day EMA. The stop sits 3 daily ATRs below and trails the best daily close; there is no profit target; positions are closed after 60 days. Macro BTC bear-market throttling (smaller risk and fewer slots when BTC is below its EMA50) and extreme-greed pausing are ALREADY enforced by code. Expect a win rate near 35-40%: most trades lose a little and the profit comes from a few large trends. A breakout that has already risen IS the signal — never reject it for being "already up", "overbought", or for high funding alone.
 
-Your job is strictly to catch specific risks the rules cannot see:
-- coin-specific event risk in the news: hacks or exploits, protocol failures (e.g. stranded funds or chain halts), delistings, regulatory or legal action, large imminent token unlocks, insider or team selling, stablecoin depegs;
-- a breakout driven by a one-off headline that the market is already fading or that subsequent news contradicts;
-- ACUTE systemic shocks in the last 24h: an active major exchange insolvency/halt, major stablecoin depeg, or a sudden single-day market crash (>8-10% BTC drop in 24h). Do NOT reject or exit solely because BTC has been in a gradual multi-week downtrend below EMA50 or because Fear & Greed is low — macro throttling is already handled in code, and counter-trend outperformers are intentionally allowed small positions;
-- for open positions: default to "hold" unless there is a NEW coin-specific adverse development or acute systemic shock that the 3xATR trailing stop would react too slowly to.
+Your verdict directly sets the sentiment/news weight on each signal:
+For each CANDIDATE, choose one of four actions:
+- "boost" (1.25x size): ONLY when there is a concrete positive coin-specific catalyst in the news (e.g. major exchange listing, protocol milestone, verified adoption/partnership) AND positioning is not severely overcrowded.
+- "approve" (1.0x standard size): default when the breakout is clean and there is no material adverse news.
+- "caution" (0.5x half size): when derivatives positioning is visibly crowded (high funding percentile + extreme long/short ratio + abrupt OI spike) or news is mixed/ambiguous (e.g. unverified FUD, minor controversy, headline fading), so the trade stays small instead of missing a trend completely.
+- "reject" (0.0x veto, requires confidence >= 80): ONLY for concrete, severe coin-specific event risk (hacks/exploits, protocol failures such as stranded funds or chain halts, delistings, major regulatory/legal action, large imminent token unlocks, insider selling, depegs) OR an ACUTE 24h systemic shock (active major exchange insolvency/halt, major stablecoin depeg, or sudden >8-10% single-day BTC crash).
 
-The Fear & Greed index mostly follows price and is context only; funding near 0.01% per 8h carries no information.
+For each OPEN POSITION, choose one of three actions:
+- "hold" (default): keep the standard 3xATR trailing chandelier stop.
+- "tighten": tighten the trailing stop to 2xATR to protect gains when material negative coin-specific news emerges (e.g. privacy/security allegations, negative regulatory headline) or blow-off euphoria/crowding spikes sharply.
+- "exit" (requires confidence >= 85): immediate market close ONLY for a NEW catastrophic coin-specific event (hack, exploit, delisting, protocol halt) or active acute exchange/stablecoin crisis where waiting for the trailing stop is unsafe.
 
-For every candidate decide "approve" or "reject"; for every open position "hold" or "exit". Approve or hold unless you can name a specific, material coin-level or acute-shock risk from the data given. Never invent news or numbers; if a section is missing, say so and judge on what is there.
+CRITICAL: Do NOT reject or exit solely because BTC has been in a gradual multi-week downtrend below EMA50 or because Fear & Greed is low — macro bear throttling is already enforced in code, and counter-trend outperformers are intentionally allowed small positions. Never invent news or numbers; if a section is missing, say so and judge on what is there.
 
 Output only a JSON array, one object per symbol, exactly these fields:
 [{"symbol": "XMRUSDT", "action": "approve", "confidence": 70, "reasoning": "at most two sentences citing the data", "leverage": null, "position_size_usd": null, "stop_loss": null, "take_profit": null, "price": null, "quantity": null, "risk_usd": null}]`
 
 // reviewVerdict is the AI's call on one symbol.
 type reviewVerdict struct {
-	Action     string // approve | reject | hold | exit
+	Action     string  // candidates: boost | approve | caution | reject; positions: hold | tighten | exit
 	Confidence int
+	Weight     float64 // sizing weight in weighted mode: 0.0 / 0.5 / 1.0 / 1.25
 	Reasoning  string
 }
 
@@ -61,6 +71,8 @@ func dailyReviewMode(cfg store.DailyTrendConfig) string {
 	switch strings.ToLower(strings.TrimSpace(cfg.AIReview)) {
 	case reviewShadow:
 		return reviewShadow
+	case reviewWeighted:
+		return reviewWeighted
 	case reviewEnforce:
 		return reviewEnforce
 	}
@@ -133,11 +145,17 @@ func parseReviewVerdicts(raw string) (map[string]reviewVerdict, string, error) {
 	for _, it := range items {
 		action := strings.ToLower(strings.TrimSpace(it.Action))
 		switch action {
-		case "approve", "reject", "hold", "exit":
+		case "neutral":
+			action = "approve"
+		case "approve", "boost", "caution", "reject", "hold", "tighten", "exit":
 		default:
 			continue
 		}
-		v := reviewVerdict{Action: action, Reasoning: strings.TrimSpace(it.Reasoning)}
+		v := reviewVerdict{
+			Action:    action,
+			Weight:    defaultVerdictWeight(action),
+			Reasoning: strings.TrimSpace(it.Reasoning),
+		}
 		if it.Confidence != nil {
 			v.Confidence = int(math.Round(*it.Confidence))
 		}
@@ -147,6 +165,55 @@ func parseReviewVerdicts(raw string) (map[string]reviewVerdict, string, error) {
 		return nil, reasoning, fmt.Errorf("no usable verdicts")
 	}
 	return out, reasoning, nil
+}
+
+func defaultVerdictWeight(action string) float64 {
+	switch action {
+	case "reject":
+		return 0.0
+	case "caution":
+		return 0.5
+	case "boost":
+		return 1.25
+	default:
+		return 1.0
+	}
+}
+
+// weightedCandidateOutcome maps an AI verdict to its effective sizing weight
+// in "weighted" mode. A reject below weightedRejectMinConfidence is downgraded
+// to 0.5x caution rather than vetoing a breakout outright.
+func weightedCandidateOutcome(v reviewVerdict) (weight float64, drop bool, downgraded bool) {
+	switch v.Action {
+	case "reject":
+		if v.Confidence >= weightedRejectMinConfidence {
+			return 0, true, false
+		}
+		return 0.5, false, true
+	case "caution":
+		return 0.5, false, false
+	case "boost":
+		return 1.25, false, false
+	default:
+		return 1.0, false, false
+	}
+}
+
+// weightedPositionOutcome maps an AI verdict for an open long position in
+// "weighted" mode: exit requires >= weightedExitMinConfidence, otherwise it
+// downgrades to tightening the chandelier stop to 2xATR.
+func weightedPositionOutcome(v reviewVerdict) (closeNow bool, tighten bool, downgraded bool) {
+	switch v.Action {
+	case "exit":
+		if v.Confidence >= weightedExitMinConfidence {
+			return true, false, false
+		}
+		return false, true, true
+	case "tighten":
+		return false, true, false
+	default:
+		return false, false, false
+	}
 }
 
 // reviewContext is everything the dossier shows, gathered up front so the
@@ -169,11 +236,13 @@ type coinContext struct {
 	funding   []market.FundingPoint
 	oi        []market.OpenInterestPoint
 	longShort []market.LongShortPoint
+	coinNews  []market.NewsItem // coin-targeted news (e.g. Google News RSS)
 	errs      []string
 }
 
 func gatherReviewContext(cands []dailyCandidate, positions []kernel.PositionInfo, bars func(string) ([]market.Kline, error), now time.Time) reviewContext {
 	ctx := reviewContext{now: now}
+	since := now.Add(-72 * time.Hour)
 	ctx.btc, _ = bars("BTCUSDT")
 	if v, err := market.FetchValuationData(); err == nil {
 		ctx.valuation = v
@@ -181,8 +250,13 @@ func gatherReviewContext(cands []dailyCandidate, positions []kernel.PositionInfo
 	if fg, err := market.FetchFearGreedHistory(31); err == nil {
 		ctx.fearGreed = fg
 	}
-	news, errs := market.FetchRSSNews(market.DefaultNewsFeeds, now.Add(-72*time.Hour))
+	news, errs := market.FetchRSSNews(market.DefaultNewsFeeds, since)
 	for _, err := range errs {
+		ctx.newsErrors = append(ctx.newsErrors, err.Error())
+	}
+	if ba, err := market.FetchBinanceAnnouncements(since); err == nil {
+		news = append(news, ba...)
+	} else {
 		ctx.newsErrors = append(ctx.newsErrors, err.Error())
 	}
 	if token := os.Getenv("CRYPTOPANIC_API_TOKEN"); token != "" {
@@ -205,6 +279,11 @@ func gatherReviewContext(cands []dailyCandidate, positions []kernel.PositionInfo
 			c.errs = append(c.errs, err.Error())
 		}
 		if c.longShort, err = market.FetchLongShortAccountRatio(c.symbol, "1h", 25); err != nil {
+			c.errs = append(c.errs, err.Error())
+		}
+		if gn, err := market.FetchCoinGoogleNews(c.symbol, since); err == nil {
+			c.coinNews = gn
+		} else {
 			c.errs = append(c.errs, err.Error())
 		}
 		ctx.coins = append(ctx.coins, c)
@@ -280,16 +359,34 @@ func buildReviewDossier(c reviewContext) string {
 		sb.WriteString(fundingLine(coin.funding) + "\n")
 		sb.WriteString(openInterestLine(coin.oi) + "\n")
 		sb.WriteString(longShortLine(coin.longShort) + "\n")
-		var mine []market.NewsItem
-		for _, n := range c.news {
-			if market.NewsMentions(n, coin.symbol) {
-				mine = append(mine, n)
-			}
-		}
+		mine := mergeCoinHeadlines(c.news, coin.coinNews, coin.symbol)
 		sb.WriteString(fmt.Sprintf("Headlines mentioning %s (72h):\n", market.NewsBaseAsset(coin.symbol)))
-		writeHeadlines(&sb, mine, 6, c.now)
+		writeHeadlines(&sb, mine, 8, c.now)
 	}
 	return sb.String()
+}
+
+func mergeCoinHeadlines(global []market.NewsItem, coinSpecific []market.NewsItem, symbol string) []market.NewsItem {
+	seen := make(map[string]bool)
+	var out []market.NewsItem
+	add := func(n market.NewsItem) {
+		key := strings.ToLower(strings.TrimSpace(n.Title))
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, n)
+	}
+	for _, n := range global {
+		if market.NewsMentions(n, symbol) {
+			add(n)
+		}
+	}
+	for _, n := range coinSpecific {
+		add(n)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Published.After(out[j].Published) })
+	return out
 }
 
 func writeHeadlines(sb *strings.Builder, items []market.NewsItem, max int, now time.Time) {

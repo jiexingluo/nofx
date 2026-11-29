@@ -41,7 +41,14 @@ func TestParseReviewVerdicts(t *testing.T) {
 }
 
 func TestDailyReviewMode(t *testing.T) {
-	for in, want := range map[string]string{"": reviewOff, "off": reviewOff, " Shadow ": reviewShadow, "enforce": reviewEnforce, "yes": reviewOff} {
+	for in, want := range map[string]string{
+		"":           reviewOff,
+		"off":        reviewOff,
+		" Shadow ":   reviewShadow,
+		"WEIGHTED":   reviewWeighted,
+		"enforce":    reviewEnforce,
+		"yes":        reviewOff,
+	} {
 		if got := dailyReviewMode(store.DailyTrendConfig{AIReview: in}); got != want {
 			t.Errorf("dailyReviewMode(%q) = %q, want %q", in, got, want)
 		}
@@ -105,5 +112,78 @@ func TestApplyReviewVerdictsDropsRejectedCandidates(t *testing.T) {
 	kept := at.applyReviewVerdicts(cands, nil, verdicts, logf, &store.DecisionRecord{})
 	if len(kept) != 2 || kept[0].symbol != "AUSDT" || kept[1].symbol != "CUSDT" {
 		t.Fatalf("kept = %+v, want A and C (no verdict means kept)", kept)
+	}
+}
+
+func TestParseReviewVerdictsWeightedActions(t *testing.T) {
+	raw := `[{"symbol":"VVVUSDT","action":"boost","confidence":78,"reasoning":"Major catalyst"},` +
+		`{"symbol":"PEPEUSDT","action":"caution","confidence":70,"reasoning":"Crowded funding"},` +
+		`{"symbol":"SOLUSDT","action":"neutral","confidence":65,"reasoning":"Clean breakout"},` +
+		`{"symbol":"ZECUSDT","action":"tighten","confidence":80,"reasoning":"Privacy controversy"}]`
+	got, _, err := parseReviewVerdicts(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["VVVUSDT"].Action != "boost" || got["VVVUSDT"].Weight != 1.25 {
+		t.Fatalf("VVV verdict = %+v", got["VVVUSDT"])
+	}
+	if got["PEPEUSDT"].Action != "caution" || got["PEPEUSDT"].Weight != 0.5 {
+		t.Fatalf("PEPE verdict = %+v", got["PEPEUSDT"])
+	}
+	if got["SOLUSDT"].Action != "approve" || got["SOLUSDT"].Weight != 1.0 {
+		t.Fatalf("SOL neutral should map to approve/1.0: %+v", got["SOLUSDT"])
+	}
+	if got["ZECUSDT"].Action != "tighten" {
+		t.Fatalf("ZEC verdict = %+v", got["ZECUSDT"])
+	}
+}
+
+func TestWeightedOutcomesRespectConfidenceFloors(t *testing.T) {
+	if w, drop, down := weightedCandidateOutcome(reviewVerdict{Action: "reject", Confidence: 85}); !drop || w != 0 || down {
+		t.Fatalf("reject 85%% should veto: got (w=%v drop=%v down=%v)", w, drop, down)
+	}
+	if w, drop, down := weightedCandidateOutcome(reviewVerdict{Action: "reject", Confidence: 70}); drop || w != 0.5 || !down {
+		t.Fatalf("reject 70%% should downgrade to 0.5x caution: got (w=%v drop=%v down=%v)", w, drop, down)
+	}
+	if w, drop, down := weightedCandidateOutcome(reviewVerdict{Action: "boost", Confidence: 75}); drop || w != 1.25 || down {
+		t.Fatalf("boost should weight 1.25x: got (w=%v drop=%v down=%v)", w, drop, down)
+	}
+	if closeNow, tighten, down := weightedPositionOutcome(reviewVerdict{Action: "exit", Confidence: 90}); !closeNow || tighten || down {
+		t.Fatalf("exit 90%% should close: got (%v,%v,%v)", closeNow, tighten, down)
+	}
+	if closeNow, tighten, down := weightedPositionOutcome(reviewVerdict{Action: "exit", Confidence: 78}); closeNow || !tighten || !down {
+		t.Fatalf("exit 78%% should downgrade to tighten: got (%v,%v,%v)", closeNow, tighten, down)
+	}
+}
+
+func TestApplyWeightedReviewVerdictsCandidateWeights(t *testing.T) {
+	at := &AutoTrader{}
+	cands := []dailyCandidate{{symbol: "BOOSTUSDT"}, {symbol: "CAUTUSDT"}, {symbol: "VETOUSDT"}, {symbol: "LOWREJUSDT"}, {symbol: "PLAINUSDT"}}
+	verdicts := map[string]reviewVerdict{
+		"BOOSTUSDT":  {Action: "boost", Confidence: 80, Reasoning: "listing"},
+		"CAUTUSDT":   {Action: "caution", Confidence: 70, Reasoning: "crowded"},
+		"VETOUSDT":   {Action: "reject", Confidence: 85, Reasoning: "exploit"},
+		"LOWREJUSDT": {Action: "reject", Confidence: 65, Reasoning: "uncertain"},
+	}
+	kept, weights := at.applyWeightedReviewVerdicts(cands, nil, verdicts, nil, store.DailyTrendConfig{ATRMultiple: 3}, func(string, ...interface{}) {}, &store.DecisionRecord{})
+	if len(kept) != 4 {
+		t.Fatalf("kept %d candidates (%+v), want 4 (only VETOUSDT dropped)", len(kept), kept)
+	}
+	if weights["BOOSTUSDT"] != 1.25 || weights["CAUTUSDT"] != 0.5 || weights["LOWREJUSDT"] != 0.5 {
+		t.Fatalf("unexpected weights: %+v", weights)
+	}
+}
+
+func TestMergeCoinHeadlinesDeduplicates(t *testing.T) {
+	t1 := time.Date(2026, 11, 26, 7, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 11, 26, 6, 0, 0, 0, time.UTC)
+	global := []market.NewsItem{{Title: "Venice AI faces privacy allegations", Source: "cryptobriefing.com", Published: t2}}
+	coin := []market.NewsItem{
+		{Title: "Venice AI faces privacy allegations", Source: "news.google.com", Published: t2},
+		{Title: "Venice AI Founder Defends Privacy After VVV Slide", Source: "news.google.com", Published: t1},
+	}
+	got := mergeCoinHeadlines(global, coin, "VVVUSDT")
+	if len(got) != 2 || got[0].Title != "Venice AI Founder Defends Privacy After VVV Slide" {
+		t.Fatalf("got %+v, want 2 deduplicated newest-first items", got)
 	}
 }

@@ -265,7 +265,8 @@ export interface DailyTrendConfig {
   risk_per_trade?: number
   max_positions?: number
   entry_window_hours?: number
-  ai_review?: 'off' | 'shadow' | 'enforce' // AI review of candidates/positions; shadow = record only
+  ai_review?: 'off' | 'shadow' | 'weighted' | 'enforce' // AI review of candidates/positions; weighted = graded sizing + event veto
   top_volume_limit?: number // when > 0, scan top-N liquid Binance USDT-M perps instead of static symbols
   bear_regime?: 'off' | 'half' | 'pause' // throttle entries when BTC daily close <= EMA50
+  max_entry_fear_greed?: number // when > 0 (e.g. 75), pause new longs if Fear & Greed >= threshold
 }

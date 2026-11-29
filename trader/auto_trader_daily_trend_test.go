@@ -232,3 +232,15 @@ func makeSeq(n int, start, step float64) []float64 {
 	}
 	return out
 }
+
+func TestExtremeGreedBrake(t *testing.T) {
+	if isExtremeGreedBlocked(0, 95) {
+		t.Fatal("disabled brake (0) must never block")
+	}
+	if isExtremeGreedBlocked(75, 74) {
+		t.Fatal("F&G 74 must not trigger 75 brake")
+	}
+	if !isExtremeGreedBlocked(75, 75) || !isExtremeGreedBlocked(75, 88) {
+		t.Fatal("F&G >= 75 must trigger extreme-greed brake")
+	}
+}

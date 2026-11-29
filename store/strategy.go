@@ -1040,9 +1040,9 @@ type DailyTrendConfig struct {
 
 	// AI review of each close's candidates and open positions against market,
 	// sentiment, positioning and news context: "off" (default), "shadow"
-	// (verdicts are recorded but never change a trade — how the AI's value is
-	// measured before it is trusted), or "enforce" (rejected candidates are
-	// skipped, "exit" verdicts close the position).
+	// (verdicts are recorded but never change a trade), "weighted" (graded
+	// sizing weights 0.0x/0.5x/1.0x/1.25x + stop tightening + high-confidence
+	// event veto/exit), or "enforce" (binary reject/exit).
 	AIReview string `json:"ai_review,omitempty"`
 
 	// Dynamic liquid universe: when > 0, scan the top N active Binance USDT-M
@@ -1055,6 +1055,12 @@ type DailyTrendConfig struct {
 	// and halve risk_per_trade), or "pause" (no new entries; open positions are
 	// still managed by their chandelier stops).
 	BearRegime string `json:"bear_regime,omitempty"`
+
+	// Quantitative extreme-greed sentiment brake: when > 0 (e.g. 75), pause new
+	// long entries whenever the latest Fear & Greed Index is >= this threshold
+	// to avoid chasing late-cycle retail euphoria. Open positions continue to be
+	// managed by their trailing stops and AI review.
+	MaxEntryFearGreed int `json:"max_entry_fear_greed,omitempty"`
 }
 
 // DefaultDailyTrendSymbols is the 23-coin universe the scheme was tested on.

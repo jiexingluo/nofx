@@ -117,6 +117,19 @@ func (at *AutoTrader) runDailyTrendCycle(ctx *kernel.Context, record *store.Deci
 			logf("%s", bearNote)
 		}
 
+		// Quantitative extreme-greed sentiment brake (e.g. Fear & Greed >= 75).
+		if !paused && cfg.MaxEntryFearGreed > 0 {
+			if fg, err := market.FetchFearGreedHistory(1); err == nil && len(fg) > 0 {
+				if isExtremeGreedBlocked(cfg.MaxEntryFearGreed, fg[len(fg)-1].Value) {
+					paused = true
+					logf("extreme greed brake (Fear & Greed %d %s >= %d): new entries paused",
+						fg[len(fg)-1].Value, fg[len(fg)-1].Label, cfg.MaxEntryFearGreed)
+				}
+			} else if err != nil {
+				logf("Fear & Greed unavailable (%v), extreme-greed brake skipped this cycle", err)
+			}
+		}
+
 		var cands []dailyCandidate
 		var minNotionals map[string]float64
 		if !paused {
@@ -124,12 +137,34 @@ func (at *AutoTrader) runDailyTrendCycle(ctx *kernel.Context, record *store.Deci
 			minNotionals = mn
 			cands = at.findDailyBreakouts(cfg, symbols, dayClose, held, bars, logf)
 		}
-		// One review per daily close; a failed review retries next cycle.
-		if mode := dailyReviewMode(cfg); mode != reviewOff && at.dailyReviewedClose != dayClose.UnixMilli() && (len(cands) > 0 || longs > 0) {
-			if verdicts := at.reviewDailyTrend(mode, cands, ctx.Positions, bars, logf, record); verdicts != nil {
-				at.dailyReviewedClose = dayClose.UnixMilli()
-				if mode == reviewEnforce {
-					cands = at.applyReviewVerdicts(cands, ctx.Positions, verdicts, logf, record)
+
+		// One AI review per daily close; cached verdicts stay active across all
+		// hourly retries in the entry window so rejected/weighted candidates keep
+		// their exact AI decision on subsequent hours.
+		var weights map[string]float64
+		if mode := dailyReviewMode(cfg); mode != reviewOff && (len(cands) > 0 || longs > 0) {
+			freshReview := false
+			if at.dailyReviewedClose != dayClose.UnixMilli() {
+				if verdicts := at.reviewDailyTrend(mode, cands, ctx.Positions, bars, logf, record); verdicts != nil {
+					at.dailyReviewedClose = dayClose.UnixMilli()
+					at.dailyReviewedVerdicts = verdicts
+					freshReview = true
+				}
+			}
+			if at.dailyReviewedClose == dayClose.UnixMilli() && len(at.dailyReviewedVerdicts) > 0 {
+				switch mode {
+				case reviewEnforce:
+					positionsForAction := ctx.Positions
+					if !freshReview {
+						positionsForAction = nil
+					}
+					cands = at.applyReviewVerdicts(cands, positionsForAction, at.dailyReviewedVerdicts, logf, record)
+				case reviewWeighted:
+					positionsForAction := ctx.Positions
+					if !freshReview {
+						positionsForAction = nil
+					}
+					cands, weights = at.applyWeightedReviewVerdicts(cands, positionsForAction, at.dailyReviewedVerdicts, bars, cfg, logf, record)
 				}
 			}
 		}
@@ -137,7 +172,7 @@ func (at *AutoTrader) runDailyTrendCycle(ctx *kernel.Context, record *store.Deci
 			effCfg := cfg
 			effCfg.MaxPositions = effMaxPos
 			effCfg.RiskPerTrade = effRisk
-			at.openDailyBreakouts(ctx, effCfg, minNotionals, cands, logf, record)
+			at.openDailyBreakouts(ctx, effCfg, minNotionals, weights, cands, logf, record)
 		}
 	} else {
 		logf("no entries: %.1fh since the %s close, window is %dh", since.Hours(), dayClose.Format("2006-01-02"), cfg.EntryWindowHours)
@@ -159,14 +194,18 @@ func (at *AutoTrader) manageDailyTrendPosition(pos kernel.PositionInfo, cfg stor
 		at.closeDailyTrendPosition(pos, "max hold reached", logf, record)
 		return
 	}
+	at.updateDailyTrendStop(pos, cfg.ATRDays, cfg.ATRMultiple, "daily stop", bars, logf, record)
+}
 
+func (at *AutoTrader) updateDailyTrendStop(pos kernel.PositionInfo, atrDays int, atrMult float64, label string,
+	bars func(string) ([]market.Kline, error), logf func(string, ...interface{}), record *store.DecisionRecord) {
 	b, err := bars(pos.Symbol)
-	if err != nil || len(b) <= cfg.ATRDays {
+	if err != nil || len(b) <= atrDays {
 		logf("%s: daily bars unavailable (%v), resting stop left as is", pos.Symbol, err)
 		return
 	}
-	atr := wilderATR(b, cfg.ATRDays)
-	candidate := chandelierStop(b, entryMs, pos.EntryPrice, atr, cfg.ATRMultiple)
+	atr := wilderATR(b, atrDays)
+	candidate := chandelierStop(b, pos.UpdateTime, pos.EntryPrice, atr, atrMult)
 	current, found, err := at.restingStopPrice(pos.Symbol, "long")
 	if err != nil {
 		logf("%s: could not read open orders (%v), stop left as is this cycle", pos.Symbol, err)
@@ -176,8 +215,8 @@ func (at *AutoTrader) manageDailyTrendPosition(pos kernel.PositionInfo, cfg stor
 		return // stops only ever move up, and ignore sub-tick rounding noise
 	}
 	if candidate >= pos.MarkPrice {
-		logf("%s: wanted stop %.6f is at/above mark %.6f, closing at market", pos.Symbol, candidate, pos.MarkPrice)
-		at.closeDailyTrendPosition(pos, "daily stop already crossed", logf, record)
+		logf("%s: wanted %s %.6f is at/above mark %.6f, closing at market", pos.Symbol, label, candidate, pos.MarkPrice)
+		at.closeDailyTrendPosition(pos, label+" already crossed", logf, record)
 		return
 	}
 	if found {
@@ -190,7 +229,7 @@ func (at *AutoTrader) manageDailyTrendPosition(pos kernel.PositionInfo, cfg stor
 		logf("%s: failed to place stop %.6f (%v), position unprotected until next cycle", pos.Symbol, candidate, err)
 		return
 	}
-	logf("%s: stop %.6f → %.6f (best close since entry − %.1f×ATR %.6f)", pos.Symbol, current, candidate, cfg.ATRMultiple, atr)
+	logf("%s: %s %.6f → %.6f (best close since entry − %.1f×ATR %.6f)", pos.Symbol, label, current, candidate, atrMult, atr)
 }
 
 func (at *AutoTrader) closeDailyTrendPosition(pos kernel.PositionInfo, why string, logf func(string, ...interface{}), record *store.DecisionRecord) {
@@ -260,8 +299,9 @@ func (at *AutoTrader) findDailyBreakouts(cfg store.DailyTrendConfig, symbols []s
 }
 
 // openDailyBreakouts fills free slots with the candidates, in order.
-func (at *AutoTrader) openDailyBreakouts(ctx *kernel.Context, cfg store.DailyTrendConfig, minNotionals map[string]float64, cands []dailyCandidate,
-	logf func(string, ...interface{}), record *store.DecisionRecord) {
+// Optional per-symbol weights (from AI weighted review) scale RiskPerTrade.
+func (at *AutoTrader) openDailyBreakouts(ctx *kernel.Context, cfg store.DailyTrendConfig, minNotionals map[string]float64,
+	weights map[string]float64, cands []dailyCandidate, logf func(string, ...interface{}), record *store.DecisionRecord) {
 	if len(cands) == 0 {
 		return
 	}
@@ -273,7 +313,13 @@ func (at *AutoTrader) openDailyBreakouts(ctx *kernel.Context, cfg store.DailyTre
 				c.symbol, 100*c.strength, cfg.BreakoutDays, cfg.MaxPositions-slots, cfg.MaxPositions)
 			continue
 		}
-		if at.openDailyTrendPosition(c.symbol, c.atr, c.reason, cfg, minNotionals, ctx.Account.TotalEquity, &available, logf, record) {
+		symCfg := cfg
+		reason := c.reason
+		if w, ok := weights[c.symbol]; ok && w > 0 && w != 1.0 {
+			symCfg.RiskPerTrade = cfg.RiskPerTrade * w
+			reason = fmt.Sprintf("%s [AI weight %.2fx]", reason, w)
+		}
+		if at.openDailyTrendPosition(c.symbol, c.atr, reason, symCfg, minNotionals, ctx.Account.TotalEquity, &available, logf, record) {
 			slots--
 		}
 	}
@@ -297,6 +343,65 @@ func (at *AutoTrader) applyReviewVerdicts(cands []dailyCandidate, positions []ke
 		}
 	}
 	return kept
+}
+
+// applyWeightedReviewVerdicts applies graded sentiment/news weights in
+// "weighted" mode: high-confidence rejects drop candidates, lower-confidence
+// rejects or cautions halve size (0.5x), boosts raise size (1.25x), and open
+// positions either tighten stops (2xATR) or close on high-confidence exits.
+func (at *AutoTrader) applyWeightedReviewVerdicts(cands []dailyCandidate, positions []kernel.PositionInfo,
+	verdicts map[string]reviewVerdict, bars func(string) ([]market.Kline, error), cfg store.DailyTrendConfig,
+	logf func(string, ...interface{}), record *store.DecisionRecord) ([]dailyCandidate, map[string]float64) {
+	kept := make([]dailyCandidate, 0, len(cands))
+	weights := make(map[string]float64, len(cands))
+	for _, c := range cands {
+		v, ok := verdicts[c.symbol]
+		if !ok {
+			kept = append(kept, c)
+			continue
+		}
+		w, drop, downgraded := weightedCandidateOutcome(v)
+		if drop {
+			logf("%s: breakout vetoed by AI weighted review (%s %d%%): %s", c.symbol, v.Action, v.Confidence, v.Reasoning)
+			continue
+		}
+		if downgraded {
+			logf("%s: AI reject (%d%% < %d%%) downgraded to %.2fx caution weight: %s",
+				c.symbol, v.Confidence, weightedRejectMinConfidence, w, v.Reasoning)
+		} else if w != 1.0 {
+			logf("%s: AI weighted review applied %.2fx weight (%s %d%%): %s", c.symbol, w, v.Action, v.Confidence, v.Reasoning)
+		}
+		weights[c.symbol] = w
+		kept = append(kept, c)
+	}
+	tightMult := math.Min(cfg.ATRMultiple, weightedTightStopATRMultiple)
+	for _, p := range positions {
+		if p.Side != "long" {
+			continue
+		}
+		v, ok := verdicts[p.Symbol]
+		if !ok {
+			continue
+		}
+		closeNow, tighten, downgraded := weightedPositionOutcome(v)
+		switch {
+		case closeNow:
+			at.closeDailyTrendPosition(p, fmt.Sprintf("AI weighted exit (%d%%): %s", v.Confidence, v.Reasoning), logf, record)
+		case tighten:
+			if downgraded {
+				logf("%s: AI exit (%d%% < %d%%) downgraded to %.1f×ATR stop tighten: %s",
+					p.Symbol, v.Confidence, weightedExitMinConfidence, tightMult, v.Reasoning)
+			} else {
+				logf("%s: AI review tightening stop to %.1f×ATR (%d%%): %s", p.Symbol, tightMult, v.Confidence, v.Reasoning)
+			}
+			at.updateDailyTrendStop(p, cfg.ATRDays, tightMult, "AI-tightened stop", bars, logf, record)
+		}
+	}
+	return kept, weights
+}
+
+func isExtremeGreedBlocked(maxFearGreed, currentValue int) bool {
+	return maxFearGreed > 0 && currentValue >= maxFearGreed
 }
 
 func (at *AutoTrader) openDailyTrendPosition(symbol string, atr float64, reason string, cfg store.DailyTrendConfig,

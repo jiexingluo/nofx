@@ -160,6 +160,158 @@ func FetchCryptoPanicNews(token, plan string, currencies []string) ([]NewsItem, 
 	return parseCryptoPanic(body)
 }
 
+const binanceAnnouncementsURL = "https://www.binance.com/bapi/composite/v1/public/cms/article/list/query?type=1&pageNo=1&pageSize=20"
+
+// FetchBinanceAnnouncements returns recent official Binance listing, delisting,
+// maintenance and exchange news announcements published after since.
+func FetchBinanceAnnouncements(since time.Time) ([]NewsItem, error) {
+	req, err := http.NewRequest("GET", binanceAnnouncementsURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36")
+	req.Header.Set("Accept", "application/json")
+	resp, err := newsHTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("binance announcements: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("binance announcements read: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("binance announcements HTTP %d", resp.StatusCode)
+	}
+	return parseBinanceAnnouncements(body, since)
+}
+
+func parseBinanceAnnouncements(body []byte, since time.Time) ([]NewsItem, error) {
+	var resp struct {
+		Data struct {
+			Catalogs []struct {
+				CatalogID   int    `json:"catalogId"`
+				CatalogName string `json:"catalogName"`
+				Articles    []struct {
+					Code        string `json:"code"`
+					Title       string `json:"title"`
+					ReleaseDate int64  `json:"releaseDate"`
+				} `json:"articles"`
+			} `json:"catalogs"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse binance announcements: %w", err)
+	}
+	out := make([]NewsItem, 0, 32)
+	for _, cat := range resp.Data.Catalogs {
+		if !isRelevantBinanceCatalog(cat.CatalogID, cat.CatalogName) {
+			continue
+		}
+		for _, a := range cat.Articles {
+			title := strings.TrimSpace(a.Title)
+			if title == "" || a.ReleaseDate <= 0 {
+				continue
+			}
+			pub := time.UnixMilli(a.ReleaseDate).UTC()
+			if !pub.After(since) {
+				continue
+			}
+			link := ""
+			if a.Code != "" {
+				link = "https://www.binance.com/en/support/announcement/" + a.Code
+			}
+			out = append(out, NewsItem{
+				Title:     title,
+				Source:    "binance.com",
+				URL:       link,
+				Published: pub,
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Published.After(out[j].Published) })
+	return out, nil
+}
+
+func isRelevantBinanceCatalog(id int, name string) bool {
+	// Keep listings (48), exchange news (49), maintenance (157), delistings (161),
+	// and skip promotional/trading-competition noise (e.g. 93 Latest Activities).
+	switch id {
+	case 48, 49, 157, 161:
+		return true
+	}
+	lower := strings.ToLower(name)
+	for _, kw := range []string{"listing", "delist", "maintenance", "binance news"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// FetchCoinGoogleNews queries Google News RSS for coin-specific crypto headlines
+// published after since. This fills the blind spot where mainstream RSS feeds
+// do not cover mid-cap altcoins (e.g. VVV / Venice AI).
+func FetchCoinGoogleNews(symbol string, since time.Time) ([]NewsItem, error) {
+	query := buildCoinNewsQuery(symbol)
+	if query == "" {
+		return nil, nil
+	}
+	endpoint := "https://news.google.com/rss/search?q=" + url.QueryEscape(query+" when:3d") + "&hl=en-US&gl=US&ceid=US:en"
+	req, err := http.NewRequest("GET", endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36")
+	resp, err := newsHTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("google news %s: %w", symbol, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("google news %s read: %w", symbol, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("google news %s HTTP %d", symbol, resp.StatusCode)
+	}
+	parsed, err := parseRSS(body, "news.google.com")
+	if err != nil {
+		return nil, fmt.Errorf("google news %s: %w", symbol, err)
+	}
+	out := make([]NewsItem, 0, len(parsed))
+	for _, it := range parsed {
+		if it.Published.After(since) && NewsMentions(it, symbol) {
+			out = append(out, it)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Published.After(out[j].Published) })
+	return out, nil
+}
+
+func buildCoinNewsQuery(symbol string) string {
+	base := NewsBaseAsset(symbol)
+	if base == "" {
+		return ""
+	}
+	names := coinNewsNames[base]
+	if len(names) == 0 {
+		return fmt.Sprintf("%q crypto", base)
+	}
+	// Use at most 2 distinct terms (e.g. "Venice" OR "VVV") + crypto context.
+	quoted := make([]string, 0, 2)
+	for _, n := range names {
+		quoted = append(quoted, fmt.Sprintf("%q", n))
+		if len(quoted) == 2 {
+			break
+		}
+	}
+	if len(quoted) == 1 {
+		return quoted[0] + " crypto"
+	}
+	return "(" + strings.Join(quoted, " OR ") + ") crypto"
+}
+
 func parseCryptoPanic(body []byte) ([]NewsItem, error) {
 	type code struct {
 		Code string `json:"code"`

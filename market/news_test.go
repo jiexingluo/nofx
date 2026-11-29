@@ -102,3 +102,56 @@ func TestIsCryptoHeadline(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBinanceAnnouncementsFiltersCatalogsAndAge(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	since := now.Add(-72 * time.Hour)
+	recentMs := now.Add(-12 * time.Hour).UnixMilli()
+	oldMs := now.Add(-100 * time.Hour).UnixMilli()
+	body := []byte(`{"data":{"catalogs":[
+		{"catalogId":161,"catalogName":"Delisting","articles":[
+			{"code":"abc","title":"Binance Will Delist BADUSDT Perpetual Contract","releaseDate":` + int64Str(recentMs) + `},
+			{"code":"old","title":"Old Delisting","releaseDate":` + int64Str(oldMs) + `}
+		]},
+		{"catalogId":93,"catalogName":"Latest Activities","articles":[
+			{"code":"promo","title":"Trade and Win 10000 USDC","releaseDate":` + int64Str(recentMs) + `}
+		]}
+	]}}`)
+	got, err := parseBinanceAnnouncements(body, since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Source != "binance.com" || got[0].Title != "Binance Will Delist BADUSDT Perpetual Contract" {
+		t.Fatalf("got %+v, want only recent delisting announcement", got)
+	}
+}
+
+func TestBuildCoinNewsQuery(t *testing.T) {
+	if got := buildCoinNewsQuery("VVVUSDT"); got != `("Venice" OR "VVV") crypto` {
+		t.Fatalf("VVVUSDT query = %q", got)
+	}
+	if got := buildCoinNewsQuery("1000PEPEUSDT"); got != `("Pepe" OR "PEPE") crypto` {
+		t.Fatalf("1000PEPEUSDT query = %q", got)
+	}
+	if got := buildCoinNewsQuery("UNKNOWNUSDT"); got != `"UNKNOWN" crypto` {
+		t.Fatalf("UNKNOWNUSDT query = %q", got)
+	}
+}
+
+func int64Str(v int64) string {
+	return time.UnixMilli(v).UTC().Format("") + fmtInt64(v)
+}
+
+func fmtInt64(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
+}
