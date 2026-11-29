@@ -1044,6 +1044,17 @@ type DailyTrendConfig struct {
 	// measured before it is trusted), or "enforce" (rejected candidates are
 	// skipped, "exit" verdicts close the position).
 	AIReview string `json:"ai_review,omitempty"`
+
+	// Dynamic liquid universe: when > 0, scan the top N active Binance USDT-M
+	// perpetuals by 24h quote volume (excluding stablecoins/indices) instead of
+	// only the static Symbols list, falling back to Symbols on fetch error.
+	TopVolumeLimit int `json:"top_volume_limit,omitempty"`
+
+	// Macro bear-regime throttle when BTC daily close <= BTC EMA(TrendEMADays):
+	// "off" (default — no throttle), "half" (halve max_positions with floor 1
+	// and halve risk_per_trade), or "pause" (no new entries; open positions are
+	// still managed by their chandelier stops).
+	BearRegime string `json:"bear_regime,omitempty"`
 }
 
 // DefaultDailyTrendSymbols is the 23-coin universe the scheme was tested on.

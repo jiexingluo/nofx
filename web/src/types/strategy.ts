@@ -266,4 +266,6 @@ export interface DailyTrendConfig {
   max_positions?: number
   entry_window_hours?: number
   ai_review?: 'off' | 'shadow' | 'enforce' // AI review of candidates/positions; shadow = record only
+  top_volume_limit?: number // when > 0, scan top-N liquid Binance USDT-M perps instead of static symbols
+  bear_regime?: 'off' | 'half' | 'pause' // throttle entries when BTC daily close <= EMA50
 }

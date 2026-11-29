@@ -158,3 +158,77 @@ func TestDailyTrendFloorDefaultsToTheTraderMinimum(t *testing.T) {
 		}
 	}
 }
+
+// Regression for 2026-11-23: candidate 19.152017 vs exchange-rounded 19.152000
+// cancelled and re-placed the identical stop 24 times in a row.
+func TestShouldRaiseDailyStopIgnoresTickRoundingChurn(t *testing.T) {
+	if shouldRaiseDailyStop(19.152000, 19.152017, true) {
+		t.Fatal("sub-0.1% tick-rounding delta must not trigger cancel/replace churn")
+	}
+	if !shouldRaiseDailyStop(19.152000, 21.233843, true) {
+		t.Fatal("material chandelier raise must replace the resting stop")
+	}
+	if !shouldRaiseDailyStop(0, 17.413864, false) {
+		t.Fatal("missing resting stop must always be placed")
+	}
+	if shouldRaiseDailyStop(19.152000, 0, true) {
+		t.Fatal("non-positive candidate must never replace a stop")
+	}
+}
+
+func TestDailyBreakoutScoreNormalizesByATR(t *testing.T) {
+	// Coin A breaks out +3% with 3% daily ATR (1.0 ATR move);
+	// Coin B breaks out +4% with 12% daily ATR (0.33 ATR noise).
+	// Volatility-adjusted ranking must prefer A over B.
+	scoreA := dailyBreakoutScore(0.03, 100, 3)
+	scoreB := dailyBreakoutScore(0.04, 100, 12)
+	if scoreA <= scoreB {
+		t.Fatalf("expected clean breakout scoreA (%.3f) > noisy scoreB (%.3f)", scoreA, scoreB)
+	}
+}
+
+func TestEffectiveDailyTrendLimitsBearRegime(t *testing.T) {
+	bullBTC := flatBars(makeSeq(60, 100, 1)...)  // close 159 > EMA50
+	bearBTC := flatBars(makeSeq(60, 200, -1)...) // close 141 < EMA50
+
+	cfg := store.DailyTrendConfig{MaxPositions: 5, RiskPerTrade: 0.02, TrendEMADays: 50, BearRegime: "half"}
+	if mp, r, paused, _ := effectiveDailyTrendLimits(cfg, bullBTC); mp != 5 || r != 0.02 || paused {
+		t.Fatalf("bull BTC should not throttle: got (%d, %v, %v)", mp, r, paused)
+	}
+	if mp, r, paused, note := effectiveDailyTrendLimits(cfg, bearBTC); mp != 2 || math.Abs(r-0.01) > 1e-12 || paused || note == "" {
+		t.Fatalf("bear BTC with half should throttle to (2, 0.01, false): got (%d, %v, %v, %q)", mp, r, paused, note)
+	}
+
+	cfgPause := cfg
+	cfgPause.BearRegime = "pause"
+	if mp, _, paused, _ := effectiveDailyTrendLimits(cfgPause, bearBTC); !paused || mp != 0 {
+		t.Fatalf("bear BTC with pause should block new entries: got (%d, paused=%v)", mp, paused)
+	}
+
+	cfgOff := cfg
+	cfgOff.BearRegime = "off"
+	if mp, r, paused, _ := effectiveDailyTrendLimits(cfgOff, bearBTC); mp != 5 || r != 0.02 || paused {
+		t.Fatalf("bear_regime=off must never throttle: got (%d, %v, %v)", mp, r, paused)
+	}
+}
+
+func TestSymbolDailyTrendMinNotionalCombinesFloors(t *testing.T) {
+	dyn := map[string]float64{"ALTUSDT": 5, "BIGUSDT": 25, "BTCUSDT": 5}
+	if got := symbolDailyTrendMinNotional("ALTUSDT", dyn); got != 10 {
+		t.Fatalf("ALTUSDT floor = %v, want 10 (trader minimum)", got)
+	}
+	if got := symbolDailyTrendMinNotional("BIGUSDT", dyn); got != 25 {
+		t.Fatalf("BIGUSDT floor = %v, want 25 (dynamic exchange filter)", got)
+	}
+	if got := symbolDailyTrendMinNotional("BTCUSDT", dyn); got != 50 {
+		t.Fatalf("BTCUSDT floor = %v, want 50 (static override)", got)
+	}
+}
+
+func makeSeq(n int, start, step float64) []float64 {
+	out := make([]float64, n)
+	for i := range out {
+		out[i] = start + float64(i)*step
+	}
+	return out
+}
