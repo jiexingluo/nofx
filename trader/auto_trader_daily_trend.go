@@ -49,6 +49,13 @@ const (
 	// resting stop, so exchange tick-size rounding never causes hourly churn
 	// (e.g. 19.152000 → 19.152017 cancelling and re-placing 19.152 every hour).
 	dailyTrendStopRaiseMinStep = 0.001
+	// Align daily-trend hourly cycles to 65 seconds past each UTC hour so the
+	// 00:00 UTC daily close is scanned at 00:01:05 UTC instead of drifting to
+	// restart-time minutes (e.g. :50 / :53).
+	dailyTrendCycleOffset = 65 * time.Second
+	// Skip chasing a daily breakout if live price has already jumped more than
+	// 1.0 daily ATR above the 00:00 UTC closing bar.
+	dailyTrendMaxChaseATR = 1.0
 )
 
 // dailyTrendConfig returns the daily trend rules (defaults filled in) and
@@ -246,11 +253,12 @@ func (at *AutoTrader) closeDailyTrendPosition(pos kernel.PositionInfo, why strin
 
 // dailyCandidate is one breakout at the latest daily close.
 type dailyCandidate struct {
-	symbol   string
-	strength float64 // how far the close cleared the prior high
-	score    float64 // volatility-adjusted breakout strength (strength / ATR%)
-	atr      float64
-	reason   string
+	symbol     string
+	closePrice float64 // the 00:00 UTC closed daily bar price (reference for chase guard)
+	strength   float64 // how far the close cleared the prior high
+	score      float64 // volatility-adjusted breakout strength (strength / ATR%)
+	atr        float64
+	reason     string
 }
 
 // findDailyBreakouts returns this close's breakouts among coins not held and
@@ -281,7 +289,7 @@ func (at *AutoTrader) findDailyBreakouts(cfg store.DailyTrendConfig, symbols []s
 			last := closes[len(closes)-1]
 			atr := wilderATR(b, cfg.ATRDays)
 			score := dailyBreakoutScore(strength, last, atr)
-			found = append(found, dailyCandidate{symbol: sym, strength: strength, score: score, atr: atr,
+			found = append(found, dailyCandidate{symbol: sym, closePrice: last, strength: strength, score: score, atr: atr,
 				reason: fmt.Sprintf("daily close %.6f > %d-day high %.6f (+%.2f%%, %.2f×ATR) and above EMA%d",
 					last, cfg.BreakoutDays, last/(1+strength), 100*strength, score, cfg.TrendEMADays)})
 		}
@@ -319,7 +327,7 @@ func (at *AutoTrader) openDailyBreakouts(ctx *kernel.Context, cfg store.DailyTre
 			symCfg.RiskPerTrade = cfg.RiskPerTrade * w
 			reason = fmt.Sprintf("%s [AI weight %.2fx]", reason, w)
 		}
-		if at.openDailyTrendPosition(c.symbol, c.atr, reason, symCfg, minNotionals, ctx.Account.TotalEquity, &available, logf, record) {
+		if at.openDailyTrendPosition(c.symbol, c.closePrice, c.atr, reason, symCfg, minNotionals, ctx.Account.TotalEquity, &available, logf, record) {
 			slots--
 		}
 	}
@@ -404,11 +412,38 @@ func isExtremeGreedBlocked(maxFearGreed, currentValue int) bool {
 	return maxFearGreed > 0 && currentValue >= maxFearGreed
 }
 
-func (at *AutoTrader) openDailyTrendPosition(symbol string, atr float64, reason string, cfg store.DailyTrendConfig,
+// isIntradayChaseTooFar blocks chasing a breakout when live price has already
+// surged more than dailyTrendMaxChaseATR (1.0 daily ATR) above the 00:00 UTC
+// closing bar (e.g. FIGHTUSDT +28.2% / +2.72xATR after a 50m delay).
+func isIntradayChaseTooFar(livePrice, dailyClose, atr float64) bool {
+	return dailyClose > 0 && atr > 0 && (livePrice-dailyClose) > dailyTrendMaxChaseATR*atr
+}
+
+// nextAlignedCycleDelay returns how long to sleep so the next cycle lands at
+// (UTC interval boundary + offset), e.g. :01:05 past each UTC hour for a 1h
+// interval, preventing restart-time drift away from the 00:00 UTC daily close.
+func nextAlignedCycleDelay(now time.Time, interval, offset time.Duration) time.Duration {
+	if interval <= 0 {
+		return time.Minute
+	}
+	nowUTC := now.UTC()
+	next := nowUTC.Truncate(interval).Add(offset)
+	if next.Sub(nowUTC) < 30*time.Second {
+		next = next.Add(interval)
+	}
+	return next.Sub(nowUTC)
+}
+
+func (at *AutoTrader) openDailyTrendPosition(symbol string, dailyClose, atr float64, reason string, cfg store.DailyTrendConfig,
 	minNotionals map[string]float64, equity float64, available *float64, logf func(string, ...interface{}), record *store.DecisionRecord) bool {
 	price, err := at.trader.GetMarketPrice(symbol)
 	if err != nil || price <= 0 || atr <= 0 {
 		logf("%s: no price/ATR (price %.6f, atr %.6f, err %v), skipped", symbol, price, atr, err)
+		return false
+	}
+	if isIntradayChaseTooFar(price, dailyClose, atr) {
+		logf("%s: price %.6f already +%.1f%% (+%.2f×ATR) above daily close %.6f, skipping chase",
+			symbol, price, 100*(price/dailyClose-1), (price-dailyClose)/atr, dailyClose)
 		return false
 	}
 	stop := price - cfg.ATRMultiple*atr

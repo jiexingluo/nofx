@@ -581,9 +581,6 @@ func (at *AutoTrader) Run() error {
 		}
 	}
 
-	ticker := time.NewTicker(at.config.ScanInterval)
-	defer ticker.Stop()
-
 	for {
 		at.isRunningMutex.RLock()
 		running := at.isRunning
@@ -593,8 +590,16 @@ func (at *AutoTrader) Run() error {
 			break
 		}
 
+		wait := at.config.ScanInterval
+		if !isGridStrategy {
+			if _, on := at.dailyTrendConfig(); on && at.config.ScanInterval >= 15*time.Minute {
+				wait = nextAlignedCycleDelay(time.Now().UTC(), at.config.ScanInterval, dailyTrendCycleOffset)
+			}
+		}
+		timer := time.NewTimer(wait)
+
 		select {
-		case <-ticker.C:
+		case <-timer.C:
 			if isGridStrategy {
 				if err := at.RunGridCycle(); err != nil {
 					at.logErrorf("❌ Grid execution failed: %v", err)
@@ -605,6 +610,7 @@ func (at *AutoTrader) Run() error {
 				}
 			}
 		case <-at.stopMonitorCh:
+			timer.Stop()
 			at.logInfof("⏹ Stop signal received, exiting automatic trading main loop")
 			return nil
 		}

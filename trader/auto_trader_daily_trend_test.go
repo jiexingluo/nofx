@@ -244,3 +244,40 @@ func TestExtremeGreedBrake(t *testing.T) {
 		t.Fatal("F&G >= 75 must trigger extreme-greed brake")
 	}
 }
+
+// Regression for 2026-11-30: restarting at :53 drifted the hourly loop to
+// 00:53 UTC instead of 00:01 UTC.
+func TestNextAlignedCycleDelayLandsAtHourlyOffset(t *testing.T) {
+	offset := 65 * time.Second
+	cases := []struct {
+		name string
+		now  time.Time
+		want time.Time
+	}{
+		{"mid-hour restart aligns to next :01:05", time.Date(2026, 11, 30, 15, 38, 0, 0, time.UTC), time.Date(2026, 11, 30, 16, 1, 5, 0, time.UTC)},
+		{"just after 00:00 hits 00:01:05", time.Date(2026, 12, 1, 0, 0, 10, 0, time.UTC), time.Date(2026, 12, 1, 0, 1, 5, 0, time.UTC)},
+		{"too close to :01:05 skips double-fire", time.Date(2026, 12, 1, 0, 0, 50, 0, time.UTC), time.Date(2026, 12, 1, 1, 1, 5, 0, time.UTC)},
+		{"23:01:06 lands at 00:01:05 UTC", time.Date(2026, 11, 30, 23, 1, 6, 0, time.UTC), time.Date(2026, 12, 1, 0, 1, 5, 0, time.UTC)},
+	}
+	for _, tc := range cases {
+		d := nextAlignedCycleDelay(tc.now, time.Hour, offset)
+		got := tc.now.Add(d)
+		if !got.Equal(tc.want) {
+			t.Errorf("%s: got %v (delay %v), want %v", tc.name, got, d, tc.want)
+		}
+	}
+}
+
+// Regression for 2026-11-30 FIGHTUSDT: daily close 0.01093, ATR 0.001133;
+// entering at 00:01 near 0.0112 is fine, chasing +28.2% at 0.014016 is blocked.
+func TestIntradayChaseGuardBlocksVerticalSpike(t *testing.T) {
+	if isIntradayChaseTooFar(0.01120, 0.01093, 0.001133) {
+		t.Fatal("small +0.24xATR move near 00:01 open must be allowed")
+	}
+	if !isIntradayChaseTooFar(0.014016, 0.01093, 0.001133) {
+		t.Fatal("chasing +2.72xATR (+28.2%) above daily close must be blocked")
+	}
+	if isIntradayChaseTooFar(0.01050, 0.01093, 0.001133) {
+		t.Fatal("pullback below daily close must never be treated as a chase")
+	}
+}

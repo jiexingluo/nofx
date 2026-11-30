@@ -158,8 +158,41 @@ func (t *FuturesTrader) GetTrades(startTime time.Time, limit int) ([]types.Trade
 	return trades, nil
 }
 
+const (
+	// Binance /fapi/v1/userTrades enforces a strict 7-day maximum window per query;
+	// if startTime is older than 7 days without endTime, Binance returns only
+	// [startTime, startTime+7d], causing newer trades to be missed forever.
+	binanceTradeQueryWindow = 7*24*time.Hour - time.Minute
+	binanceMaxTradeWindows  = 13 // ~90 days safety ceiling
+)
+
+func splitBinanceTradeWindows(start, end time.Time) [][2]time.Time {
+	if !end.After(start) {
+		return nil
+	}
+	if end.Sub(start) <= binanceTradeQueryWindow {
+		return [][2]time.Time{{start, end}}
+	}
+	// If start is very old, clamp to the most recent ~90 days.
+	earliest := end.Add(-time.Duration(binanceMaxTradeWindows) * binanceTradeQueryWindow)
+	if start.Before(earliest) {
+		start = earliest
+	}
+	var windows [][2]time.Time
+	for cur := start; cur.Before(end) && len(windows) < binanceMaxTradeWindows; {
+		next := cur.Add(binanceTradeQueryWindow)
+		if next.After(end) {
+			next = end
+		}
+		windows = append(windows, [2]time.Time{cur, next})
+		cur = next.Add(time.Millisecond)
+	}
+	return windows
+}
+
 // GetTradesForSymbol retrieves trade history for a specific symbol
-// This is more reliable than using Income API which may have delays
+// This is more reliable than using Income API which may have delays.
+// Splits queries spanning >7 days into Binance-compliant 7-day chunks.
 func (t *FuturesTrader) GetTradesForSymbol(symbol string, startTime time.Time, limit int) ([]types.TradeRecord, error) {
 	if limit <= 0 {
 		limit = 100
@@ -168,34 +201,52 @@ func (t *FuturesTrader) GetTradesForSymbol(symbol string, startTime time.Time, l
 		limit = 1000
 	}
 
-	accountTrades, err := t.client.NewListAccountTradeService().
-		Symbol(symbol).
-		StartTime(startTime.UnixMilli()).
-		Limit(limit).
-		Do(context.Background())
-	if err != nil {
-		return nil, fmt.Errorf("failed to get trade history for %s: %w", symbol, err)
+	now := time.Now().UTC()
+	windows := splitBinanceTradeWindows(startTime.UTC(), now)
+	if len(windows) == 0 {
+		return nil, nil
 	}
 
 	var trades []types.TradeRecord
-	for _, at := range accountTrades {
-		price, _ := strconv.ParseFloat(at.Price, 64)
-		qty, _ := strconv.ParseFloat(at.Quantity, 64)
-		fee, _ := strconv.ParseFloat(at.Commission, 64)
-		pnl, _ := strconv.ParseFloat(at.RealizedPnl, 64)
-
-		trade := types.TradeRecord{
-			TradeID:      strconv.FormatInt(at.ID, 10),
-			Symbol:       at.Symbol,
-			Side:         string(at.Side),
-			PositionSide: string(at.PositionSide),
-			Price:        price,
-			Quantity:     qty,
-			RealizedPnL:  pnl,
-			Fee:          fee,
-			Time:         time.UnixMilli(at.Time).UTC(),
+	seen := make(map[string]bool)
+	for _, w := range windows {
+		remaining := limit - len(trades)
+		if remaining <= 0 {
+			break
 		}
-		trades = append(trades, trade)
+		accountTrades, err := t.client.NewListAccountTradeService().
+			Symbol(symbol).
+			StartTime(w[0].UnixMilli()).
+			EndTime(w[1].UnixMilli()).
+			Limit(remaining).
+			Do(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("failed to get trade history for %s: %w", symbol, err)
+		}
+
+		for _, at := range accountTrades {
+			id := strconv.FormatInt(at.ID, 10)
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			price, _ := strconv.ParseFloat(at.Price, 64)
+			qty, _ := strconv.ParseFloat(at.Quantity, 64)
+			fee, _ := strconv.ParseFloat(at.Commission, 64)
+			pnl, _ := strconv.ParseFloat(at.RealizedPnl, 64)
+
+			trades = append(trades, types.TradeRecord{
+				TradeID:      id,
+				Symbol:       at.Symbol,
+				Side:         string(at.Side),
+				PositionSide: string(at.PositionSide),
+				Price:        price,
+				Quantity:     qty,
+				RealizedPnL:  pnl,
+				Fee:          fee,
+				Time:         time.UnixMilli(at.Time).UTC(),
+			})
+		}
 	}
 
 	return trades, nil
