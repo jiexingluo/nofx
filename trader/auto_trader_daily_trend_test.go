@@ -281,3 +281,31 @@ func TestIntradayChaseGuardBlocksVerticalSpike(t *testing.T) {
 		t.Fatal("pullback below daily close must never be treated as a chase")
 	}
 }
+
+// Regression for 2026-12-01: under bear_regime=half (2% -> 1% risk) on a $159
+// account, approve signals like EULUSDT (2.05% risk at 10.50 floor) must be
+// allowed up to 3.0%, while high-vol caution signals (EVAA 2.79%) stay capped
+// at 2.0%.
+func TestDailyTrendFloorRiskCapBearRegimeSmallAccount(t *testing.T) {
+	approveCap := dailyTrendFloorRiskCap(0.02, 0.01, 1.0)
+	if math.Abs(approveCap-0.03) > 1e-12 {
+		t.Fatalf("bear approve cap = %v, want 0.03", approveCap)
+	}
+	cautionCap := dailyTrendFloorRiskCap(0.02, 0.005, 0.5)
+	if math.Abs(cautionCap-0.02) > 1e-12 {
+		t.Fatalf("bear caution cap = %v, want 0.02", cautionCap)
+	}
+	bullCap := dailyTrendFloorRiskCap(0.02, 0.02, 1.0)
+	if math.Abs(bullCap-0.04) > 1e-12 {
+		t.Fatalf("bull approve cap = %v, want 0.04", bullCap)
+	}
+
+	// EULUSDT-like approve: 31% stop -> 10.50 floor risks 2.04% on $159.15 -> allowed
+	if n, ok := dailyTrendSizedNotionalWithCap(159.15, 0.01, approveCap, 100, 10.33, 3, 10); !ok || n != 10.5 {
+		t.Fatalf("approve 2.04%% floor risk should open at 10.5, got (%v, %v)", n, ok)
+	}
+	// EVAA-like caution: 42% stop -> 10.50 floor risks 2.77% > 2.0% caution cap -> skipped
+	if _, ok := dailyTrendSizedNotionalWithCap(159.15, 0.005, cautionCap, 100, 14.0, 3, 10); ok {
+		t.Fatal("caution 2.77% floor risk must still be skipped under 2.0% cap")
+	}
+}

@@ -179,7 +179,7 @@ func (at *AutoTrader) runDailyTrendCycle(ctx *kernel.Context, record *store.Deci
 			effCfg := cfg
 			effCfg.MaxPositions = effMaxPos
 			effCfg.RiskPerTrade = effRisk
-			at.openDailyBreakouts(ctx, effCfg, minNotionals, weights, cands, logf, record)
+			at.openDailyBreakouts(ctx, effCfg, cfg.RiskPerTrade, minNotionals, weights, cands, logf, record)
 		}
 	} else {
 		logf("no entries: %.1fh since the %s close, window is %dh", since.Hours(), dayClose.Format("2006-01-02"), cfg.EntryWindowHours)
@@ -308,8 +308,11 @@ func (at *AutoTrader) findDailyBreakouts(cfg store.DailyTrendConfig, symbols []s
 
 // openDailyBreakouts fills free slots with the candidates, in order.
 // Optional per-symbol weights (from AI weighted review) scale RiskPerTrade.
-func (at *AutoTrader) openDailyBreakouts(ctx *kernel.Context, cfg store.DailyTrendConfig, minNotionals map[string]float64,
-	weights map[string]float64, cands []dailyCandidate, logf func(string, ...interface{}), record *store.DecisionRecord) {
+// baseRisk is the unthrottled config RiskPerTrade used to bound min-notional
+// floor top-ups so small accounts are not locked out during bear throttling.
+func (at *AutoTrader) openDailyBreakouts(ctx *kernel.Context, cfg store.DailyTrendConfig, baseRisk float64,
+	minNotionals map[string]float64, weights map[string]float64, cands []dailyCandidate,
+	logf func(string, ...interface{}), record *store.DecisionRecord) {
 	if len(cands) == 0 {
 		return
 	}
@@ -323,11 +326,16 @@ func (at *AutoTrader) openDailyBreakouts(ctx *kernel.Context, cfg store.DailyTre
 		}
 		symCfg := cfg
 		reason := c.reason
-		if w, ok := weights[c.symbol]; ok && w > 0 && w != 1.0 {
-			symCfg.RiskPerTrade = cfg.RiskPerTrade * w
-			reason = fmt.Sprintf("%s [AI weight %.2fx]", reason, w)
+		aiWeight := 1.0
+		if w, ok := weights[c.symbol]; ok && w > 0 {
+			aiWeight = w
+			if w != 1.0 {
+				symCfg.RiskPerTrade = cfg.RiskPerTrade * w
+				reason = fmt.Sprintf("%s [AI weight %.2fx]", reason, w)
+			}
 		}
-		if at.openDailyTrendPosition(c.symbol, c.closePrice, c.atr, reason, symCfg, minNotionals, ctx.Account.TotalEquity, &available, logf, record) {
+		maxFloorRisk := dailyTrendFloorRiskCap(baseRisk, symCfg.RiskPerTrade, aiWeight)
+		if at.openDailyTrendPosition(c.symbol, c.closePrice, c.atr, reason, symCfg, maxFloorRisk, minNotionals, ctx.Account.TotalEquity, &available, logf, record) {
 			slots--
 		}
 	}
@@ -435,7 +443,7 @@ func nextAlignedCycleDelay(now time.Time, interval, offset time.Duration) time.D
 }
 
 func (at *AutoTrader) openDailyTrendPosition(symbol string, dailyClose, atr float64, reason string, cfg store.DailyTrendConfig,
-	minNotionals map[string]float64, equity float64, available *float64, logf func(string, ...interface{}), record *store.DecisionRecord) bool {
+	maxFloorRisk float64, minNotionals map[string]float64, equity float64, available *float64, logf func(string, ...interface{}), record *store.DecisionRecord) bool {
 	price, err := at.trader.GetMarketPrice(symbol)
 	if err != nil || price <= 0 || atr <= 0 {
 		logf("%s: no price/ATR (price %.6f, atr %.6f, err %v), skipped", symbol, price, atr, err)
@@ -453,15 +461,16 @@ func (at *AutoTrader) openDailyTrendPosition(symbol string, dailyClose, atr floa
 	}
 
 	minNotional := symbolDailyTrendMinNotional(symbol, minNotionals)
+	floor := minNotional * dailyTrendMinNotionalHeadroom
 	rawNotional := dailyTrendNotional(equity, cfg.RiskPerTrade, price, atr, cfg.ATRMultiple)
-	notional, ok := dailyTrendSizedNotional(equity, cfg.RiskPerTrade, price, atr, cfg.ATRMultiple, minNotional)
+	notional, ok := dailyTrendSizedNotionalWithCap(equity, cfg.RiskPerTrade, maxFloorRisk, price, atr, cfg.ATRMultiple, minNotional)
 	if !ok {
-		logf("%s: breakout, but %.2f USDT at %.1f%% risk is under the %.0f USDT minimum and topping up to it would risk %.2f%% of equity, skipped",
+		logf("%s: breakout, but %.2f USDT at %.1f%% risk is under the %.2f USDT floor and topping up would risk %.2f%% (cap %.1f%%), skipped",
 			symbol, rawNotional, 100*cfg.RiskPerTrade,
-			minNotional, 100*minNotional*(cfg.ATRMultiple*atr/price)/equity)
+			floor, 100*floor*(cfg.ATRMultiple*atr/price)/equity, 100*maxFloorRisk)
 		return false
 	}
-	if floor := minNotional * dailyTrendMinNotionalHeadroom; rawNotional < floor {
+	if rawNotional < floor {
 		logf("%s: %.2f USDT at %.1f%% risk is under the exchange minimum, opening at %.2f USDT instead",
 			symbol, rawNotional, 100*cfg.RiskPerTrade, notional)
 	}
@@ -619,11 +628,27 @@ func chandelierStop(bars []market.Kline, entryMs int64, entryPrice, atr, mult fl
 	return best - mult*atr
 }
 
+// dailyTrendFloorRiskCap returns the maximum equity fraction a min-notional
+// floor top-up is allowed to risk. Decouples bear-regime risk halving from
+// locking out small accounts: approve/boost signals can top up to 3.0% (or
+// 2×effectiveRisk when higher), while AI caution signals stay tighter at 2.0%.
+func dailyTrendFloorRiskCap(baseRisk, effectiveRisk, aiWeight float64) float64 {
+	if aiWeight > 0 && aiWeight < 1.0 {
+		return math.Min(0.02, 2*baseRisk*aiWeight)
+	}
+	bearBaseCap := math.Min(0.03, 1.5*baseRisk)
+	return math.Max(2*effectiveRisk, bearBaseCap)
+}
+
 // dailyTrendSizedNotional returns the notional to trade: the risk-sized one,
 // or the exchange minimum when that is below it, as long as trading the
 // minimum never risks more than twice RiskPerTrade. ok is false when no size
 // both reaches the minimum and stays inside that ceiling.
 func dailyTrendSizedNotional(equity, riskFraction, price, atr, mult, minNotional float64) (float64, bool) {
+	return dailyTrendSizedNotionalWithCap(equity, riskFraction, 2*riskFraction, price, atr, mult, minNotional)
+}
+
+func dailyTrendSizedNotionalWithCap(equity, riskFraction, maxFloorRisk, price, atr, mult, minNotional float64) (float64, bool) {
 	notional := dailyTrendNotional(equity, riskFraction, price, atr, mult)
 	if notional <= 0 {
 		return 0, false
@@ -633,7 +658,7 @@ func dailyTrendSizedNotional(equity, riskFraction, price, atr, mult, minNotional
 		return notional, true
 	}
 	riskAtFloor := floor * (mult * atr / price) / equity
-	if riskAtFloor > 2*riskFraction {
+	if riskAtFloor > maxFloorRisk {
 		return 0, false
 	}
 	return floor, true
