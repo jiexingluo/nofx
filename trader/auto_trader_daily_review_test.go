@@ -1,6 +1,7 @@
 package trader
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"nofx/kernel"
 	"nofx/market"
 	"nofx/store"
+	"nofx/trader/types"
 )
 
 func TestParseReviewVerdicts(t *testing.T) {
@@ -185,5 +187,111 @@ func TestMergeCoinHeadlinesDeduplicates(t *testing.T) {
 	got := mergeCoinHeadlines(global, coin, "VVVUSDT")
 	if len(got) != 2 || got[0].Title != "Venice AI Founder Defends Privacy After VVV Slide" {
 		t.Fatalf("got %+v, want 2 deduplicated newest-first items", got)
+	}
+}
+
+func TestBuildReviewDossierShortCandidateAndOpenShortPnLSign(t *testing.T) {
+	now := time.Date(2026, 12, 19, 0, 5, 0, 0, time.UTC)
+	shortCand := dailyCandidate{symbol: "SOLUSDT", side: "short", reason: "short breakdown: close 54.0 < 20-day low 55.0 (-1.82%) and below EMA50"}
+	winShort := kernel.PositionInfo{Symbol: "AVAXUSDT", Side: "short", EntryPrice: 10, MarkPrice: 8.5, UpdateTime: now.Add(-72 * time.Hour).UnixMilli()}
+	loseShort := kernel.PositionInfo{Symbol: "ETHUSDT", Side: "short", EntryPrice: 1500, MarkPrice: 1650, UpdateTime: now.Add(-24 * time.Hour).UnixMilli()}
+
+	// 250-bar BTC series triggers EMA50 vs EMA200 line in dossier.
+	c := reviewContext{
+		now: now,
+		btc: risingBars(250, 40000),
+		coins: []coinContext{
+			{symbol: "SOLUSDT", candidate: &shortCand, bars: risingBars(60, 60)},
+			{symbol: "AVAXUSDT", position: &winShort},
+			{symbol: "ETHUSDT", position: &loseShort},
+		},
+	}
+	got := buildReviewDossier(c)
+	for _, want := range []string{
+		"EMA50", "vs EMA200",
+		"## Candidate SOLUSDT (SHORT) — short breakdown: close 54.0",
+		"Direction: SHORT",
+		// Winning short: entry 10, mark 8.5 -> (1 - 8.5/10)*100 = +15.00%
+		"## Open position AVAXUSDT (SHORT) — entry 10, mark 8.5 (+15.00%), held 3.0 days",
+		// Losing short: entry 1500, mark 1650 -> (1 - 1650/1500)*100 = -10.00%
+		"## Open position ETHUSDT (SHORT) — entry 1500, mark 1650 (-10.00%), held 1.0 days",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("short dossier missing %q\n---\n%s", want, got)
+		}
+	}
+}
+
+func TestApplyWeightedReviewVerdictsForShortPositions(t *testing.T) {
+	now := time.Date(2026, 12, 19, 0, 5, 0, 0, time.UTC)
+	entryMs := now.Add(-5 * 24 * time.Hour).UnixMilli()
+	// Constant range ±2 -> Wilder ATR = 4. Lowest close after entry is 80.
+	// Tightened 2.0xATR short stop = 80 + 2.0*4 = 88.
+	bars := []market.Kline{
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 4000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 3000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 2000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 1000},
+		{High: 82, Low: 78, Close: 80, CloseTime: entryMs + 1000},
+	}
+	atr := wilderATR(bars, 3)
+	wantTightStop := 80 + 2.0*atr
+
+	mock := &fakeDailyTrendTrader{
+		openOrders: map[string][]types.OpenOrder{
+			"SOLUSDT":  {{Symbol: "SOLUSDT", PositionSide: "SHORT", Type: "STOP_MARKET", StopPrice: wantTightStop + 6.0}},
+			"AVAXUSDT": {{Symbol: "AVAXUSDT", PositionSide: "SHORT", Type: "STOP_MARKET", StopPrice: wantTightStop + 6.0}},
+		},
+	}
+	at := &AutoTrader{trader: mock}
+	cands := []dailyCandidate{
+		{symbol: "ETHUSDT", side: "short"},
+		{symbol: "DOGEUSDT", side: "short"},
+	}
+	positions := []kernel.PositionInfo{
+		{Symbol: "SOLUSDT", Side: "short", EntryPrice: 100, MarkPrice: 82, Quantity: 1, UpdateTime: entryMs},
+		{Symbol: "AVAXUSDT", Side: "short", EntryPrice: 100, MarkPrice: 82, Quantity: 1, UpdateTime: entryMs},
+		{Symbol: "LINKUSDT", Side: "short", EntryPrice: 100, MarkPrice: 82, Quantity: 1, UpdateTime: entryMs},
+	}
+	verdicts := map[string]reviewVerdict{
+		"ETHUSDT":  {Action: "boost", Confidence: 80, Reasoning: "major unlock"},
+		"DOGEUSDT": {Action: "reject", Confidence: 85, Reasoning: "surprise ETF listing"},
+		"SOLUSDT":  {Action: "tighten", Confidence: 75, Reasoning: "short squeeze risk"},
+		"AVAXUSDT": {Action: "exit", Confidence: 70, Reasoning: "mild bounce rumor"}, // < 85% -> downgrade to tighten
+		"LINKUSDT": {Action: "exit", Confidence: 90, Reasoning: "major ETF shock"},   // >= 85% -> immediate CloseShort
+	}
+	cfg := store.DailyTrendConfig{ATRDays: 3, ATRMultiple: 3.0, ShortATRMultiple: 2.5}
+	rec := &store.DecisionRecord{}
+	kept, weights := at.applyWeightedReviewVerdicts(cands, positions, verdicts,
+		func(string) ([]market.Kline, error) { return bars, nil }, cfg, func(string, ...interface{}) {}, rec)
+
+	if len(kept) != 1 || kept[0].symbol != "ETHUSDT" || weights["ETHUSDT"] != 1.25 {
+		t.Fatalf("short candidates = %+v weights=%+v, want only ETHUSDT @ 1.25x", kept, weights)
+	}
+	if len(mock.setStopCalls) != 2 {
+		t.Fatalf("expected 2 tightened SHORT stops (SOLUSDT tighten + AVAXUSDT downgraded exit), got %+v", mock.setStopCalls)
+	}
+	for _, sc := range mock.setStopCalls {
+		if sc.positionSide != "SHORT" || math.Abs(sc.stopPrice-wantTightStop) > 1e-9 {
+			t.Fatalf("unexpected tightened short stop: %+v, want SHORT @ %.6f", sc, wantTightStop)
+		}
+	}
+	if len(mock.closeShortCalls) != 1 || mock.closeShortCalls[0].symbol != "LINKUSDT" {
+		t.Fatalf("expected LINKUSDT high-confidence exit via CloseShort, got %+v", mock.closeShortCalls)
+	}
+	if len(rec.Decisions) != 1 || rec.Decisions[0].Action != "close_short" || rec.Decisions[0].Symbol != "LINKUSDT" {
+		t.Fatalf("unexpected close decision: %+v", rec.Decisions)
+	}
+}
+
+func TestApplyReviewVerdictsEnforceClosesShort(t *testing.T) {
+	mock := &fakeDailyTrendTrader{}
+	at := &AutoTrader{trader: mock}
+	positions := []kernel.PositionInfo{{Symbol: "SOLUSDT", Side: "short", EntryPrice: 60, MarkPrice: 62, Quantity: 1}}
+	verdicts := map[string]reviewVerdict{"SOLUSDT": {Action: "exit", Confidence: 90, Reasoning: "major catalyst"}}
+	rec := &store.DecisionRecord{}
+	at.applyReviewVerdicts(nil, positions, verdicts, func(string, ...interface{}) {}, rec)
+	if len(mock.closeShortCalls) != 1 || mock.closeShortCalls[0].symbol != "SOLUSDT" {
+		t.Fatalf("enforce mode exit must close short via CloseShort, got %+v", mock.closeShortCalls)
 	}
 }

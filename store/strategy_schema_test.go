@@ -207,3 +207,33 @@ func TestDailyTrendConfigRoundTripsBothLayouts(t *testing.T) {
 		t.Fatalf("nested layout lost the daily trend block: %s", raw)
 	}
 }
+
+func TestDailyTrendV5ConfigRoundTripsAndDefaults(t *testing.T) {
+	flat := []byte(`{"risk_control":{"max_positions":5,"disable_shorts":false,"daily_trend":{"enabled":true,"bear_regime":"short_majors","short_entry_mode":"hybrid","short_symbols":["ETHUSDT","SOLUSDT"],"short_max_positions":2,"short_atr_multiple":3.0,"short_min_fear_greed":12,"short_max_neg_daily_funding":-0.0003}}}`)
+	var cfg StrategyConfig
+	if err := json.Unmarshal(flat, &cfg); err != nil {
+		t.Fatalf("unmarshal v5 flat: %v", err)
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal v5 nested: %v", err)
+	}
+	var back StrategyConfig
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatalf("unmarshal v5 nested: %v", err)
+	}
+	got := back.RiskControl.DailyTrend
+	if got == nil || got.BearRegime != "short_majors" || got.ShortEntryMode != "hybrid" ||
+		len(got.ShortSymbols) != 2 || got.ShortSymbols[0] != "ETHUSDT" ||
+		got.ShortMaxPositions != 2 || got.ShortATRMultiple != 3.0 ||
+		got.ShortMinFearGreed != 12 || got.ShortMaxNegDailyFunding != -0.0003 {
+		t.Fatalf("v5 fields did not round-trip: %+v", got)
+	}
+
+	def := (DailyTrendConfig{Enabled: true, BearRegime: "short_majors"}).WithDefaults()
+	if def.ShortEntryMode != "breakdown" || len(def.ShortSymbols) != 10 ||
+		def.ShortMaxPositions != 3 || def.ShortATRMultiple != 2.5 ||
+		def.ShortMinFearGreed != 10 || def.ShortMaxNegDailyFunding != -0.0002 {
+		t.Fatalf("unexpected v5 defaults: %+v", def)
+	}
+}

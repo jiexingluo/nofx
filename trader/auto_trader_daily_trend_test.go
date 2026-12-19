@@ -1,12 +1,16 @@
 package trader
 
 import (
+	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
+	"nofx/kernel"
 	"nofx/market"
 	"nofx/store"
+	"nofx/trader/types"
 )
 
 func flatBars(closes ...float64) []market.Kline {
@@ -307,5 +311,512 @@ func TestDailyTrendFloorRiskCapBearRegimeSmallAccount(t *testing.T) {
 	// EVAA-like caution: 42% stop -> 10.50 floor risks 2.77% > 2.0% caution cap -> skipped
 	if _, ok := dailyTrendSizedNotionalWithCap(159.15, 0.005, cautionCap, 100, 14.0, 3, 10); ok {
 		t.Fatal("caution 2.77% floor risk must still be skipped under 2.0% cap")
+	}
+}
+
+type fakeDailyTrendTrader struct {
+	types.Trader
+	prices            map[string]float64
+	openOrders        map[string][]types.OpenOrder
+	setStopErr        error
+	openLongCalls     []fakeOrderCall
+	openShortCalls    []fakeOrderCall
+	closeLongCalls    []fakeOrderCall
+	closeShortCalls   []fakeOrderCall
+	setStopCalls      []fakeStopCall
+	cancelStopSymbols []string
+}
+
+type fakeOrderCall struct {
+	symbol   string
+	quantity float64
+	leverage int
+}
+
+type fakeStopCall struct {
+	symbol       string
+	positionSide string
+	quantity     float64
+	stopPrice    float64
+}
+
+func (f *fakeDailyTrendTrader) GetMarketPrice(symbol string) (float64, error) {
+	if p, ok := f.prices[symbol]; ok {
+		return p, nil
+	}
+	return 0, errors.New("price not found")
+}
+
+func (f *fakeDailyTrendTrader) SetMarginMode(symbol string, isCrossMargin bool) error { return nil }
+
+func (f *fakeDailyTrendTrader) OpenLong(symbol string, quantity float64, leverage int) (map[string]interface{}, error) {
+	f.openLongCalls = append(f.openLongCalls, fakeOrderCall{symbol: symbol, quantity: quantity, leverage: leverage})
+	return map[string]interface{}{"orderId": int64(101)}, nil
+}
+
+func (f *fakeDailyTrendTrader) OpenShort(symbol string, quantity float64, leverage int) (map[string]interface{}, error) {
+	f.openShortCalls = append(f.openShortCalls, fakeOrderCall{symbol: symbol, quantity: quantity, leverage: leverage})
+	return map[string]interface{}{"orderId": int64(202)}, nil
+}
+
+func (f *fakeDailyTrendTrader) CloseLong(symbol string, quantity float64) (map[string]interface{}, error) {
+	f.closeLongCalls = append(f.closeLongCalls, fakeOrderCall{symbol: symbol, quantity: quantity})
+	return map[string]interface{}{"orderId": int64(303)}, nil
+}
+
+func (f *fakeDailyTrendTrader) CloseShort(symbol string, quantity float64) (map[string]interface{}, error) {
+	f.closeShortCalls = append(f.closeShortCalls, fakeOrderCall{symbol: symbol, quantity: quantity})
+	return map[string]interface{}{"orderId": int64(404)}, nil
+}
+
+func (f *fakeDailyTrendTrader) SetStopLoss(symbol string, positionSide string, quantity, stopPrice float64) error {
+	f.setStopCalls = append(f.setStopCalls, fakeStopCall{symbol: symbol, positionSide: positionSide, quantity: quantity, stopPrice: stopPrice})
+	return f.setStopErr
+}
+
+func (f *fakeDailyTrendTrader) CancelStopLossOrders(symbol string) error {
+	f.cancelStopSymbols = append(f.cancelStopSymbols, symbol)
+	return nil
+}
+
+func (f *fakeDailyTrendTrader) GetOpenOrders(symbol string) ([]types.OpenOrder, error) {
+	return f.openOrders[symbol], nil
+}
+
+func TestDailyTrendKlineLimitWarmsUpEMA200(t *testing.T) {
+	if dailyTrendKlineLimit < 400 || dailyTrendKlineLimit >= 500 {
+		t.Fatalf("dailyTrendKlineLimit = %d, want [400, 499] for EMA200 warmup in Binance weight=2 tier", dailyTrendKlineLimit)
+	}
+	if got := emaLast(nil, 200); got != 0 {
+		t.Fatalf("empty emaLast = %v, want 0", got)
+	}
+	// Step series: seed at 1000, then 497 bars at 100. Seed bias must be < 1%.
+	series := make([]float64, 498)
+	series[0] = 1000
+	for i := 1; i < len(series); i++ {
+		series[i] = 100
+	}
+	ema := emaLast(series, 200)
+	// True steady state is 100; remaining weight on 900-point seed delta is (199/201)^497 ≈ 0.00694 -> ~6.25.
+	if math.Abs(ema-100) > 7.0 {
+		t.Fatalf("EMA200 startup bias too large after 498 bars: got %.3f", ema)
+	}
+}
+
+func TestClassifyDailyTrendRegimeThreeRegimes(t *testing.T) {
+	// Fewer than 200 bars -> unknown, fail-safe pause in short_majors mode.
+	shortHist := flatBars(makeSeq(199, 100, 1)...)
+	if reg, _, _, _, ok := classifyDailyTrendRegime(shortHist, 50); ok || reg != regimeUnknown {
+		t.Fatalf("199 bars must be regimeUnknown, got (%v, ok=%v)", reg, ok)
+	}
+	cfg := store.DailyTrendConfig{MaxPositions: 5, RiskPerTrade: 0.02, TrendEMADays: 50, BearRegime: "short_majors"}
+	if mp, _, paused, _ := effectiveDailyTrendLimits(cfg, shortHist); !paused || mp != 0 {
+		t.Fatalf("short_majors with <200 BTC bars must pause safely, got (mp=%d, paused=%v)", mp, paused)
+	}
+
+	// Regime 1: Bull (rising 400 bars -> close > EMA50 > EMA200).
+	bullBars := flatBars(makeSeq(400, 100, 1)...)
+	if reg, _, _, _, ok := classifyDailyTrendRegime(bullBars, 50); !ok || reg != regimeBull {
+		t.Fatalf("rising 400 bars: got (%v, ok=%v), want regimeBull", reg, ok)
+	}
+	if mp, r, paused, _ := effectiveDailyTrendLimits(cfg, bullBars); mp != 5 || r != 0.02 || paused {
+		t.Fatalf("bull regime should allow longs unthrottled: got (%d, %v, %v)", mp, r, paused)
+	}
+
+	// Regime 2: Shallow Pullback (long uptrend 395 bars, then 5-bar dip below EMA50 while EMA50 > EMA200).
+	shallow := make([]float64, 0, 400)
+	for i := 0; i < 395; i++ {
+		shallow = append(shallow, 100+float64(i))
+	}
+	for i := 0; i < 5; i++ {
+		shallow = append(shallow, 420) // below EMA50 (~468) while EMA50 >> EMA200 (~395)
+	}
+	shallowBars := flatBars(shallow...)
+	if reg, last, e50, e200, ok := classifyDailyTrendRegime(shallowBars, 50); !ok || reg != regimeShallowPullback {
+		t.Fatalf("shallow pullback: got (%v, last=%.1f e50=%.1f e200=%.1f ok=%v), want regimeShallowPullback", reg, last, e50, e200, ok)
+	}
+	if mp, _, paused, _ := effectiveDailyTrendLimits(cfg, shallowBars); !paused || mp != 0 {
+		t.Fatalf("shallow pullback must pause new entries: got (%d, paused=%v)", mp, paused)
+	}
+
+	// Regime 3: Structural Death Cross (declining 400 bars -> close < EMA50 < EMA200).
+	deathBars := flatBars(makeSeq(400, 500, -1)...)
+	if reg, last, e50, e200, ok := classifyDailyTrendRegime(deathBars, 50); !ok || reg != regimeDeathCross {
+		t.Fatalf("death cross: got (%v, last=%.1f e50=%.1f e200=%.1f ok=%v), want regimeDeathCross", reg, last, e50, e200, ok)
+	}
+	if mp, _, paused, note := effectiveDailyTrendLimits(cfg, deathBars); !paused || mp != 0 || !strings.Contains(note, "death-cross") {
+		t.Fatalf("death cross must disable longs: got (%d, paused=%v, note=%q)", mp, paused, note)
+	}
+
+	// Bull-flip helper detects BTC reclaiming EMA50 even if EMA50 < EMA200.
+	reclaim := append(makeSeq(399, 500, -1), 250) // EMA50 is ~126, close jumps to 250 > EMA50
+	if flip, _, _ := isBTCBullFlip(flatBars(reclaim...), 50); !flip {
+		t.Fatal("BTC closing above EMA50 must trigger bull_flip")
+	}
+	if flip, _, _ := isBTCBullFlip(deathBars, 50); flip {
+		t.Fatal("BTC closing below EMA50 must not trigger bull_flip")
+	}
+}
+
+func TestDailyShortSignalsModesAndRanking(t *testing.T) {
+	// Breakdown: 60 falling bars -> last close < prior 20-day low and < EMA50.
+	falling := flatBars(makeSeq(60, 200, -1)...)
+	ok, strength, kind, _ := dailyShortSignal(falling, "breakdown", 20, 50)
+	if !ok || kind != "breakdown" || math.Abs(strength-(1-141.0/142.0)) > 1e-12 {
+		t.Fatalf("breakdown: got ok=%v kind=%q strength=%v", ok, kind, strength)
+	}
+	// Tie with prior 20d low must NOT signal.
+	tied := append([]market.Kline{}, falling[:59]...)
+	tied = append(tied, market.Kline{Open: 143, High: 144, Low: 141, Close: 142, CloseTime: 60000})
+	if ok, _, _, _ := dailyShortSignal(tied, "breakdown", 20, 50); ok {
+		t.Fatal("close equal to prior 20d low must not trigger short breakdown")
+	}
+
+	// Pullback: downtrend (EMA20 < EMA50, close < EMA50), high > EMA10, red candle (close < open).
+	pb := make([]market.Kline, 60)
+	for i := 0; i < 59; i++ {
+		c := 200 - float64(i)
+		pb[i] = market.Kline{Open: c + 0.5, High: c + 1, Low: c - 1, Close: c, CloseTime: int64(i+1) * 1000}
+	}
+	// At i=59, prior closes end at 142, EMA10 ~ 146.5, EMA20 ~ 151.5, EMA50 ~ 166.
+	pb[59] = market.Kline{Open: 148, High: 152, Low: 143, Close: 144, CloseTime: 60000}
+	if ok, _, kind, _ := dailyShortSignal(pb, "pullback", 20, 50); !ok || kind != "pullback" {
+		t.Fatalf("valid pullback must signal, got ok=%v kind=%q", ok, kind)
+	}
+	// Green candle (close > open) must NOT trigger pullback.
+	pbGreen := append([]market.Kline{}, pb...)
+	pbGreen[59] = market.Kline{Open: 143, High: 152, Low: 142, Close: 144, CloseTime: 60000}
+	if ok, _, _, _ := dailyShortSignal(pbGreen, "pullback", 20, 50); ok {
+		t.Fatal("green candle must not trigger pullback short")
+	}
+	// Hybrid triggers on either pullback or breakdown.
+	if ok, _, kind, _ := dailyShortSignal(pb, "hybrid", 20, 50); !ok || kind != "pullback" {
+		t.Fatalf("hybrid on pullback bar: got ok=%v kind=%q", ok, kind)
+	}
+	if ok, _, kind, _ := dailyShortSignal(falling, "hybrid", 20, 50); !ok || kind != "breakdown" {
+		t.Fatalf("hybrid on breakdown bar: got ok=%v kind=%q", ok, kind)
+	}
+
+	// Ranking + funding filter + held skip in findDailyShortSignals.
+	dayClose := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	now := dayClose.Add(5 * time.Minute)
+	makeBreakdownBars := func(dropPct float64) []market.Kline {
+		out := make([]market.Kline, 60)
+		for i := 0; i < 59; i++ {
+			c := 100.0 - 0.5*float64(i) // ends at 71.0
+			out[i] = market.Kline{Open: c, High: c + 2, Low: c - 2, Close: c, CloseTime: dayClose.Add(-time.Duration(59-i) * 24 * time.Hour).UnixMilli()}
+		}
+		last := 71.0 * (1 - dropPct)
+		out[59] = market.Kline{Open: 71, High: 72, Low: last - 1, Close: last, CloseTime: dayClose.UnixMilli()}
+		return out
+	}
+	barMap := map[string][]market.Kline{
+		"ETHUSDT":  makeBreakdownBars(0.03), // 3% below 20d low
+		"SOLUSDT":  makeBreakdownBars(0.08), // 8% below 20d low -> must rank #1 by raw depth
+		"AVAXUSDT": makeBreakdownBars(0.10), // deeply negative funding -> filtered out
+		"ADAUSDT":  makeBreakdownBars(0.09), // held -> skipped
+	}
+	fundMap := map[string][]market.FundingPoint{
+		"ETHUSDT":  {{Time: dayClose.Add(-16 * time.Hour).UnixMilli(), Rate: 0.0001}, {Time: dayClose.Add(-8 * time.Hour).UnixMilli(), Rate: 0.0001}, {Time: dayClose.UnixMilli(), Rate: 0.0001}},
+		"SOLUSDT":  {{Time: dayClose.Add(-16 * time.Hour).UnixMilli(), Rate: -0.00005}, {Time: dayClose.Add(-8 * time.Hour).UnixMilli(), Rate: -0.00005}, {Time: dayClose.UnixMilli(), Rate: -0.00005}}, // -0.00015/d >= -0.0002 -> OK
+		"AVAXUSDT": {{Time: dayClose.Add(-16 * time.Hour).UnixMilli(), Rate: -0.0001}, {Time: dayClose.Add(-8 * time.Hour).UnixMilli(), Rate: -0.0001}, {Time: dayClose.UnixMilli(), Rate: -0.0001}},     // -0.0003/d < -0.0002 -> BLOCKED
+	}
+	at := &AutoTrader{}
+	cfg := (store.DailyTrendConfig{
+		Enabled:      true,
+		BearRegime:   "short_majors",
+		ShortSymbols: []string{"ETHUSDT", "SOLUSDT", "AVAXUSDT", "ADAUSDT", "solusdt"},
+	}).WithDefaults()
+	cands := at.findDailyShortSignals(cfg, dayClose, now, map[string]bool{"ADAUSDT": true},
+		func(sym string) ([]market.Kline, error) { return barMap[sym], nil },
+		func(sym string, limit int) ([]market.FundingPoint, error) { return fundMap[sym], nil },
+		func(string, ...interface{}) {})
+	if len(cands) != 2 {
+		t.Fatalf("got %d short candidates (%+v), want 2 (SOLUSDT, ETHUSDT)", len(cands), cands)
+	}
+	if cands[0].symbol != "SOLUSDT" || cands[1].symbol != "ETHUSDT" {
+		t.Fatalf("expected raw depth ranking [SOLUSDT, ETHUSDT], got [%s, %s]", cands[0].symbol, cands[1].symbol)
+	}
+	if cands[0].side != "short" || cands[1].side != "short" {
+		t.Fatalf("short candidates must carry side=short: %+v", cands)
+	}
+}
+
+func TestTrailingDailyFundingRateAndFilter(t *testing.T) {
+	t0 := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	now := t0.Add(2 * time.Minute)
+	// Include a print 24h earlier with +5ms jitter — must NOT be double-counted!
+	pts8h := []market.FundingPoint{
+		{Time: t0.Add(-24*time.Hour).UnixMilli() + 5, Rate: -0.0010},
+		{Time: t0.Add(-16 * time.Hour).UnixMilli(), Rate: -0.0001},
+		{Time: t0.Add(-8 * time.Hour).UnixMilli(), Rate: -0.00005},
+		{Time: t0.UnixMilli(), Rate: -0.00005},
+	}
+	sum, ok := trailingDailyFundingRate(pts8h, now)
+	if !ok || math.Abs(sum-(-0.0002)) > 1e-12 {
+		t.Fatalf("8h 24h funding sum = (%v, %v), want (-0.0002, true)", sum, ok)
+	}
+	if isShortFundingBlocked(sum, -0.0002) {
+		t.Fatal("funding exactly at -0.0002 threshold must be allowed")
+	}
+	if !isShortFundingBlocked(-0.00021, -0.0002) {
+		t.Fatal("funding -0.00021 < -0.0002 must be blocked")
+	}
+	if isShortFundingBlocked(-0.001, 0) {
+		t.Fatal("non-negative threshold must disable funding filter")
+	}
+
+	// 4h settlement prints (6 prints in 24h)
+	pts4h := make([]market.FundingPoint, 8)
+	for i := range pts4h {
+		pts4h[i] = market.FundingPoint{Time: t0.Add(-time.Duration(7-i) * 4 * time.Hour).UnixMilli(), Rate: -0.00005}
+	}
+	sum4h, ok := trailingDailyFundingRate(pts4h, now)
+	if !ok || math.Abs(sum4h-(-0.0003)) > 1e-12 {
+		t.Fatalf("4h 24h funding sum = (%v, %v), want (-0.0003, true)", sum4h, ok)
+	}
+
+	// Stale prints (>24h old) -> ok=false
+	stale := []market.FundingPoint{{Time: now.Add(-25 * time.Hour).UnixMilli(), Rate: 0.0001}}
+	if _, ok := trailingDailyFundingRate(stale, now); ok {
+		t.Fatal("stale funding history (>24h old) must return ok=false")
+	}
+}
+
+func TestExtremeFearShortBrake(t *testing.T) {
+	if !isExtremeFearShortBlocked(10, 6) || !isExtremeFearShortBlocked(10, 9) {
+		t.Fatal("F&G 6 and 9 must be blocked under ShortMinFearGreed=10")
+	}
+	if isExtremeFearShortBlocked(10, 10) || isExtremeFearShortBlocked(10, 12) {
+		t.Fatal("F&G 10 and 12 must be allowed under ShortMinFearGreed=10")
+	}
+	if isExtremeFearShortBlocked(-1, 5) {
+		t.Fatal("negative ShortMinFearGreed must disable extreme-fear floor")
+	}
+}
+
+func TestShortChaseGuard(t *testing.T) {
+	// Daily close 60, ATR 4 -> 1.0xATR drop floor is 56.
+	if isIntradayChaseTooFarForSide("short", 58.4, 60, 4) {
+		t.Fatal("-0.40xATR drop must be allowed")
+	}
+	if !isIntradayChaseTooFarForSide("short", 55.5, 60, 4) {
+		t.Fatal("-1.125xATR plunge below daily close must be blocked")
+	}
+	if isIntradayChaseTooFarForSide("short", 62.0, 60, 4) {
+		t.Fatal("bounce above daily close is a better short fill, never a chase")
+	}
+}
+
+func TestChandelierStopAndTightenForShort(t *testing.T) {
+	bars := []market.Kline{
+		{Close: 50, CloseTime: 500},  // before entry: ignored
+		{Close: 90, CloseTime: 1500}, // best low close since entry
+		{Close: 95, CloseTime: 2500},
+	}
+	// Short entry at 100, ATR 4, mult 2.5 -> best low close 90 + 2.5*4 = 100.
+	if got := chandelierStopForSide("short", bars, 1000, 100, 4, 2.5); got != 100 {
+		t.Fatalf("short chandelier stop = %v, want 100", got)
+	}
+	// Before any close after entry -> entry 100 + 10 = 110.
+	if got := chandelierStopForSide("short", bars[:1], 1000, 100, 4, 2.5); got != 110 {
+		t.Fatalf("short initial stop = %v, want 110", got)
+	}
+
+	// Ratcheting downward only + 0.1% debounce:
+	if !shouldTightenDailyStop("short", 0, 110, false) {
+		t.Fatal("missing short resting stop must always be placed")
+	}
+	if shouldTightenDailyStop("short", 110, 112, true) {
+		t.Fatal("short stop must NEVER be raised")
+	}
+	if shouldTightenDailyStop("short", 110.0, 109.95, true) {
+		t.Fatal("sub-0.1% tick-rounding decrease must not churn short stop")
+	}
+	if !shouldTightenDailyStop("short", 110.0, 105.0, true) {
+		t.Fatal("material downward stop ratchet must replace short stop")
+	}
+}
+
+func TestShortSlotCapRespectsBothShortMaxAndTotalMax(t *testing.T) {
+	cfg := store.DailyTrendConfig{MaxPositions: 5, ShortMaxPositions: 3}
+	if got := shortEntrySlots(cfg, 2, 0); got != 3 {
+		t.Fatalf("2 legacy longs, 0 shorts -> got %d slots, want 3", got)
+	}
+	if got := shortEntrySlots(cfg, 4, 0); got != 1 {
+		t.Fatalf("4 legacy longs, 0 shorts -> got %d slots, want 1 (total cap)", got)
+	}
+	if got := shortEntrySlots(cfg, 4, 2); got != 1 {
+		t.Fatalf("2 longs + 2 shorts -> got %d slots, want 1 (total cap)", got)
+	}
+	if got := shortEntrySlots(cfg, 3, 3); got != 0 {
+		t.Fatalf("3 open shorts -> got %d slots, want 0 (ShortMaxPositions cap)", got)
+	}
+}
+
+func TestSmallAccount155ShortSizingSkipsBTCAllowsMajors(t *testing.T) {
+	equity := 156.0
+	baseRisk := 0.02
+	mult := 2.5
+	capRisk := dailyTrendFloorRiskCap(baseRisk, baseRisk, 1.0) // 4.0%
+
+	// BTCUSDT: price 47278, ATR 3112, minNotional 50 -> floor $52.5 risks 5.54% > 4.0% -> SKIP
+	if _, ok := dailyTrendSizedNotionalWithCap(equity, baseRisk, capRisk, 47278, 3112, mult, 50); ok {
+		t.Fatal("BTCUSDT $52.5 floor risks 5.54% on $156 account and must be skipped")
+	}
+	// ETHUSDT: price 1562, ATR 106.4, minNotional 20 -> floor $21 risks 2.29% <= 4.0% -> OPEN at $21
+	if n, ok := dailyTrendSizedNotionalWithCap(equity, baseRisk, capRisk, 1562, 106.4, mult, 20); !ok || math.Abs(n-21.0) > 1e-9 {
+		t.Fatalf("ETHUSDT on $156 account: got (%v, %v), want (21.0, true)", n, ok)
+	}
+	// SOLUSDT: price 60.36, ATR 4.23, minNotional 10 -> raw ~$17.81 >= $10.5 -> OPEN at raw size
+	if n, ok := dailyTrendSizedNotionalWithCap(equity, baseRisk, capRisk, 60.36, 4.23, mult, 10); !ok || n < 17 || n > 19 {
+		t.Fatalf("SOLUSDT on $156 account: got (%v, %v), want (~17.81, true)", n, ok)
+	}
+	// LINKUSDT: price 7.999, ATR 0.525, minNotional 20 -> floor $21 risks 2.21% <= 4.0% -> OPEN at $21
+	if n, ok := dailyTrendSizedNotionalWithCap(equity, baseRisk, capRisk, 7.999, 0.525, mult, 20); !ok || math.Abs(n-21.0) > 1e-9 {
+		t.Fatalf("LINKUSDT on $156 account: got (%v, %v), want (21.0, true)", n, ok)
+	}
+}
+
+func TestOpenShortAndRollbackOnStopFailure(t *testing.T) {
+	cfg := store.GetDefaultStrategyConfig("en")
+	cfg.RiskControl.AltcoinMaxLeverage = 5
+	cfg.RiskControl.AltcoinMaxPositionValueRatio = 1.0
+	dt := (store.DailyTrendConfig{Enabled: true, BearRegime: "short_majors", RiskPerTrade: 0.02, ShortATRMultiple: 2.5}).WithDefaults()
+
+	// Happy path: OpenShort + resting SHORT stop ABOVE entry.
+	mock := &fakeDailyTrendTrader{prices: map[string]float64{"SOLUSDT": 60.0}}
+	at := &AutoTrader{
+		trader:                mock,
+		config:                AutoTraderConfig{StrategyConfig: &cfg},
+		positionFirstSeenTime: map[string]int64{},
+	}
+	avail := 150.0
+	rec := &store.DecisionRecord{}
+	ok := at.openDailyTrendPosition("SOLUSDT", "short", 60.5, 4.0, "short breakdown", dt, 0.04, nil, 156.0, &avail, func(string, ...interface{}) {}, rec)
+	if !ok {
+		t.Fatalf("expected short open to succeed, record=%+v", rec.Decisions)
+	}
+	if len(mock.openShortCalls) != 1 || len(mock.setStopCalls) != 1 {
+		t.Fatalf("expected 1 OpenShort and 1 SetStopLoss, got open=%d stop=%d", len(mock.openShortCalls), len(mock.setStopCalls))
+	}
+	sc := mock.setStopCalls[0]
+	if sc.positionSide != "SHORT" || math.Abs(sc.stopPrice-70.0) > 1e-9 {
+		t.Fatalf("short stop = %+v, want positionSide=SHORT stopPrice=70.0 (60 + 2.5*4)", sc)
+	}
+	if len(rec.Decisions) != 1 || rec.Decisions[0].Action != "open_short" || !rec.Decisions[0].Success {
+		t.Fatalf("unexpected decision record: %+v", rec.Decisions)
+	}
+
+	// Rollback path: if SetStopLoss fails, CloseShort must be called with exact opened quantity (NOT 0).
+	mockFail := &fakeDailyTrendTrader{
+		prices:     map[string]float64{"SOLUSDT": 60.0},
+		setStopErr: errors.New("-2021 order would immediately trigger"),
+	}
+	atFail := &AutoTrader{
+		trader:                mockFail,
+		config:                AutoTraderConfig{StrategyConfig: &cfg},
+		positionFirstSeenTime: map[string]int64{},
+	}
+	avail2 := 150.0
+	rec2 := &store.DecisionRecord{}
+	if atFail.openDailyTrendPosition("SOLUSDT", "short", 60.5, 4.0, "short breakdown", dt, 0.04, nil, 156.0, &avail2, func(string, ...interface{}) {}, rec2) {
+		t.Fatal("open must fail and roll back when SetStopLoss returns error")
+	}
+	if len(mockFail.closeShortCalls) != 1 || mockFail.closeShortCalls[0].quantity <= 0 ||
+		math.Abs(mockFail.closeShortCalls[0].quantity-mockFail.openShortCalls[0].quantity) > 1e-12 {
+		t.Fatalf("rollback CloseShort must pass exact opened quantity (not 0), got open=%+v close=%+v",
+			mockFail.openShortCalls, mockFail.closeShortCalls)
+	}
+}
+
+func TestManageShortPositionTrailingCrossedAndBullFlip(t *testing.T) {
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	entryTime := now.Add(-5 * 24 * time.Hour).UnixMilli()
+	dt := (store.DailyTrendConfig{Enabled: true, BearRegime: "short_majors", ATRDays: 3, ShortATRMultiple: 2.5, MaxHoldDays: 60}).WithDefaults()
+
+	// Bars with constant range ±2 -> Wilder ATR = 4. Lowest close after entry is 80 -> stop = 80 + 2.5*4 = 90.
+	bars := []market.Kline{
+		{High: 102, Low: 98, Close: 100, CloseTime: entryTime - 4000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryTime - 3000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryTime - 2000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryTime - 1000},
+		{High: 82, Low: 78, Close: 80, CloseTime: entryTime + 1000},
+		{High: 87, Low: 83, Close: 85, CloseTime: entryTime + 2000},
+	}
+	atr := wilderATR(bars, 3)
+	wantStop := 80 + 2.5*atr
+
+	// 1. Existing resting stop higher than wantStop -> ratchets downward.
+	mock := &fakeDailyTrendTrader{
+		openOrders: map[string][]types.OpenOrder{
+			"SOLUSDT": {{Symbol: "SOLUSDT", PositionSide: "SHORT", Type: "STOP_MARKET", StopPrice: wantStop + 5.0}},
+		},
+	}
+	at := &AutoTrader{trader: mock}
+	pos := kernel.PositionInfo{Symbol: "SOLUSDT", Side: "short", EntryPrice: 100, MarkPrice: 82, Quantity: 1, UpdateTime: entryTime}
+	rec := &store.DecisionRecord{}
+	closed := at.manageDailyTrendPosition(pos, dt, now, func(string) ([]market.Kline, error) { return bars, nil }, func(string, ...interface{}) {}, rec)
+	if closed || len(mock.cancelStopSymbols) != 1 || len(mock.setStopCalls) != 1 {
+		t.Fatalf("expected downward short stop update, closed=%v cancels=%v stops=%+v", closed, mock.cancelStopSymbols, mock.setStopCalls)
+	}
+	if mock.setStopCalls[0].positionSide != "SHORT" || math.Abs(mock.setStopCalls[0].stopPrice-wantStop) > 1e-9 {
+		t.Fatalf("got stop %+v, want SHORT @ %.6f", mock.setStopCalls[0], wantStop)
+	}
+
+	// 2. Existing stop already lower than wantStop -> must NOT raise stop.
+	mockNoRaise := &fakeDailyTrendTrader{
+		openOrders: map[string][]types.OpenOrder{
+			"SOLUSDT": {{Symbol: "SOLUSDT", PositionSide: "SHORT", Type: "STOP_MARKET", StopPrice: wantStop - 2.0}},
+		},
+	}
+	atNoRaise := &AutoTrader{trader: mockNoRaise}
+	atNoRaise.manageDailyTrendPosition(pos, dt, now, func(string) ([]market.Kline, error) { return bars, nil }, func(string, ...interface{}) {}, rec)
+	if len(mockNoRaise.cancelStopSymbols) != 0 || len(mockNoRaise.setStopCalls) != 0 {
+		t.Fatalf("short stop must never be raised: cancels=%v stops=%+v", mockNoRaise.cancelStopSymbols, mockNoRaise.setStopCalls)
+	}
+
+	// 3. Candidate stop <= MarkPrice -> market-close via CloseShort WITHOUT cancelling old stop first.
+	mockCross := &fakeDailyTrendTrader{
+		openOrders: map[string][]types.OpenOrder{
+			"SOLUSDT": {{Symbol: "SOLUSDT", PositionSide: "SHORT", Type: "STOP_MARKET", StopPrice: wantStop + 10.0}},
+		},
+	}
+	atCross := &AutoTrader{trader: mockCross}
+	posCross := pos
+	posCross.MarkPrice = wantStop + 1.0 // price bounced above wanted short stop
+	recCross := &store.DecisionRecord{}
+	if !atCross.manageDailyTrendPosition(posCross, dt, now, func(string) ([]market.Kline, error) { return bars, nil }, func(string, ...interface{}) {}, recCross) {
+		t.Fatal("crossed short stop must close position at market")
+	}
+	if len(mockCross.cancelStopSymbols) != 0 || len(mockCross.closeShortCalls) != 1 {
+		t.Fatalf("crossed short stop must call CloseShort directly without stranding old stop: cancels=%v closes=%+v",
+			mockCross.cancelStopSymbols, mockCross.closeShortCalls)
+	}
+	if len(recCross.Decisions) != 1 || recCross.Decisions[0].Action != "close_short" || !recCross.Decisions[0].Success {
+		t.Fatalf("unexpected crossed-stop decision: %+v", recCross.Decisions)
+	}
+
+	// 4. MaxHoldDays closes short via CloseShort.
+	mockHold := &fakeDailyTrendTrader{}
+	atHold := &AutoTrader{trader: mockHold}
+	posOld := pos
+	posOld.UpdateTime = now.Add(-61 * 24 * time.Hour).UnixMilli()
+	if !atHold.manageDailyTrendPosition(posOld, dt, now, func(string) ([]market.Kline, error) { return bars, nil }, func(string, ...interface{}) {}, &store.DecisionRecord{}) {
+		t.Fatal("short held past MaxHoldDays must close at market")
+	}
+	if len(mockHold.closeShortCalls) != 1 {
+		t.Fatalf("expected 1 CloseShort for MaxHoldDays, got %+v", mockHold.closeShortCalls)
+	}
+
+	// 5. Bull-flip close records close_short and calls CloseShort.
+	mockFlip := &fakeDailyTrendTrader{}
+	atFlip := &AutoTrader{trader: mockFlip}
+	recFlip := &store.DecisionRecord{}
+	if !atFlip.closeDailyTrendPosition(pos, "bull_flip (BTC > EMA50)", func(string, ...interface{}) {}, recFlip) {
+		t.Fatal("bull_flip close must succeed")
+	}
+	if len(mockFlip.closeShortCalls) != 1 || len(recFlip.Decisions) != 1 || recFlip.Decisions[0].Action != "close_short" {
+		t.Fatalf("bull_flip unexpected calls/decisions: closes=%+v decisions=%+v", mockFlip.closeShortCalls, recFlip.Decisions)
 	}
 }

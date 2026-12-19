@@ -38,23 +38,33 @@ const (
 	weightedTightStopATRMultiple = 2.0
 )
 
-const dailyReviewSystemPrompt = `You are the sentiment and event-risk reviewer for a rule-based crypto trend-following system (Binance USDT-M perpetuals, long only).
+const dailyReviewSystemPrompt = `You are the sentiment and event-risk reviewer for a rule-based crypto trend-following system (Binance USDT-M perpetuals, three-regime long/short engine).
 
-How the system trades: at each daily close it buys coins whose close beats the highest close of the prior 20 days and sits above the 50-day EMA. The stop sits 3 daily ATRs below and trails the best daily close; there is no profit target; positions are closed after 60 days. Macro BTC bear-market throttling (smaller risk and fewer slots when BTC is below its EMA50) and extreme-greed pausing are ALREADY enforced by code. Expect a win rate near 35-40%: most trades lose a little and the profit comes from a few large trends. A breakout that has already risen IS the signal — never reject it for being "already up", "overbought", or for high funding alone.
+How the system trades:
+- BULL REGIME (BTC close > EMA50): buys coins whose daily close beats the highest close of the prior 20 days and sits above EMA50. The stop sits below entry and trails the highest daily close; no profit target; max hold 60 days.
+- SHALLOW PULLBACK (BTC <= EMA50, EMA50 >= EMA200): pauses new entries.
+- STRUCTURAL DEATH CROSS BEAR REGIME (BTC < EMA50 and EMA50 < EMA200): shorts liquid top-10 majors on downtrend pullback/breakdown signals. The stop sits above entry and trails the lowest daily close downward; any open short is closed immediately if BTC closes back above EMA50.
+Macro regime gating, extreme-greed/extreme-fear brakes, and deeply-negative funding filters are ALREADY enforced by code. Expect a win rate near 35-45%: most trades lose a little and the profit comes from a few large trends. Never reject a LONG breakout for being "already up" or "overbought", and never reject a SHORT signal solely for being "already down" or "oversold".
 
-Your verdict directly sets the sentiment/news weight on each signal:
+Your verdict directly sets the sentiment/news weight on each signal. Check the Direction (LONG or SHORT) of every item carefully!
 For each CANDIDATE, choose one of four actions:
-- "boost" (1.25x size): ONLY when there is a concrete positive coin-specific catalyst in the news (e.g. major exchange listing, protocol milestone, verified adoption/partnership) AND positioning is not severely overcrowded.
-- "approve" (1.0x standard size): default when the breakout is clean and there is no material adverse news.
-- "caution" (0.5x half size): when derivatives positioning is visibly crowded (high funding percentile + extreme long/short ratio + abrupt OI spike) or news is mixed/ambiguous (e.g. unverified FUD, minor controversy, headline fading), so the trade stays small instead of missing a trend completely.
-- "reject" (0.0x veto, requires confidence >= 80): ONLY for concrete, severe coin-specific event risk (hacks/exploits, protocol failures such as stranded funds or chain halts, delistings, major regulatory/legal action, large imminent token unlocks, insider selling, depegs) OR an ACUTE 24h systemic shock (active major exchange insolvency/halt, major stablecoin depeg, or sudden >8-10% single-day BTC crash).
+- "boost" (1.25x size):
+  - LONG: ONLY when there is a concrete positive coin-specific catalyst (major exchange listing, protocol milestone, verified adoption/partnership) AND long positioning is not severely overcrowded.
+  - SHORT: ONLY when there is a concrete bearish coin-specific catalyst (hack/exploit, delisting, major imminent token unlock, insider/foundation distribution, severe regulatory/legal action) AND short positioning is not severely overcrowded.
+- "approve" (1.0x standard size): default when the signal is clean and there is no material contradictory news.
+- "caution" (0.5x half size):
+  - LONG: crowded long positioning (high funding percentile + extreme long/short ratio + OI spike) or mixed/ambiguous negative news.
+  - SHORT: crowded short positioning (low/negative funding percentile + heavily short-skewed positioning + short-squeeze risk) or mixed/ambiguous positive headlines.
+- "reject" (0.0x veto, requires confidence >= 80):
+  - LONG: ONLY for concrete, severe adverse coin-specific event risk (hacks/exploits, protocol failures/halts, delistings, major regulatory/legal action, large imminent unlocks, insider selling, depegs) OR an ACUTE 24h systemic crash (exchange insolvency/halt, stablecoin depeg, sudden >8-10% single-day BTC crash).
+  - SHORT: ONLY for a concrete major bullish coin-specific shock catalyst (surprise major listing/ETF approval, landmark partnership/buyback, sudden protocol rescue) OR severe short-squeeze / deeply negative funding crowding where entering a short is dangerous.
 
 For each OPEN POSITION, choose one of three actions:
-- "hold" (default): keep the standard 3xATR trailing chandelier stop.
-- "tighten": tighten the trailing stop to 2xATR to protect gains when material negative coin-specific news emerges (e.g. privacy/security allegations, negative regulatory headline) or blow-off euphoria/crowding spikes sharply.
-- "exit" (requires confidence >= 85): immediate market close ONLY for a NEW catastrophic coin-specific event (hack, exploit, delisting, protocol halt) or active acute exchange/stablecoin crisis where waiting for the trailing stop is unsafe.
+- "hold" (default): keep the standard trailing chandelier stop.
+- "tighten": tighten the trailing stop to 2xATR to protect gains — for LONG on material negative coin-specific news or blow-off euphoria/crowding; for SHORT on emerging short-squeeze risk (negative funding crowding + OI spike + sharp bounce) or material bullish coin-specific news.
+- "exit" (requires confidence >= 85): immediate market close ONLY for a NEW catastrophic contradictory event — for LONG: hack, exploit, delisting, protocol halt, or active exchange/stablecoin crisis; for SHORT: surprise ETF/major listing/buyback shock or active violent short-squeeze cascade where waiting for the trailing stop is unsafe.
 
-CRITICAL: Do NOT reject or exit solely because BTC has been in a gradual multi-week downtrend below EMA50 or because Fear & Greed is low — macro bear throttling is already enforced in code, and counter-trend outperformers are intentionally allowed small positions. Never invent news or numbers; if a section is missing, say so and judge on what is there.
+CRITICAL: Do NOT reject or exit solely because BTC is in a multi-week trend or because Fear & Greed is elevated/depressed — macro regime and sentiment brakes are already enforced in code. Never invent news or numbers; if a section is missing, say so and judge on what is there.
 
 Output only a JSON array, one object per symbol, exactly these fields:
 [{"symbol": "XMRUSDT", "action": "approve", "confidence": 70, "reasoning": "at most two sentences citing the data", "leverage": null, "position_size_usd": null, "stop_loss": null, "take_profit": null, "price": null, "quantity": null, "risk_usd": null}]`
@@ -292,7 +302,8 @@ func gatherReviewContext(cands []dailyCandidate, positions []kernel.PositionInfo
 		add(coinContext{symbol: cands[i].symbol, candidate: &cands[i]})
 	}
 	for i := range positions {
-		if positions[i].Side == "long" {
+		side := strings.ToLower(strings.TrimSpace(positions[i].Side))
+		if side == "long" || side == "short" {
 			add(coinContext{symbol: positions[i].Symbol, position: &positions[i]})
 		}
 	}
@@ -340,18 +351,36 @@ func buildReviewDossier(c reviewContext) string {
 		sb.WriteString("\n")
 		switch {
 		case coin.candidate != nil:
-			sb.WriteString(fmt.Sprintf("## Candidate %s — %s\n", coin.symbol, coin.candidate.reason))
+			side := strings.ToLower(strings.TrimSpace(coin.candidate.side))
+			if side == "short" {
+				sb.WriteString(fmt.Sprintf("## Candidate %s (SHORT) — %s\n", coin.symbol, coin.candidate.reason))
+				sb.WriteString("Direction: SHORT\n")
+			} else {
+				sb.WriteString(fmt.Sprintf("## Candidate %s — %s\n", coin.symbol, coin.candidate.reason))
+				sb.WriteString("Direction: LONG\n")
+			}
 		case coin.position != nil:
 			p := coin.position
+			side := strings.ToLower(strings.TrimSpace(p.Side))
 			pnl := 0.0
 			if p.EntryPrice > 0 {
-				pnl = (p.MarkPrice/p.EntryPrice - 1) * 100
+				if side == "short" {
+					pnl = (1 - p.MarkPrice/p.EntryPrice) * 100
+				} else {
+					pnl = (p.MarkPrice/p.EntryPrice - 1) * 100
+				}
 			}
 			held := ""
 			if p.UpdateTime > 0 {
 				held = fmt.Sprintf(", held %.1f days", c.now.Sub(time.UnixMilli(p.UpdateTime)).Hours()/24)
 			}
-			sb.WriteString(fmt.Sprintf("## Open position %s — entry %.6g, mark %.6g (%+.2f%%)%s\n", coin.symbol, p.EntryPrice, p.MarkPrice, pnl, held))
+			if side == "short" {
+				sb.WriteString(fmt.Sprintf("## Open position %s (SHORT) — entry %.6g, mark %.6g (%+.2f%%)%s\n", coin.symbol, p.EntryPrice, p.MarkPrice, pnl, held))
+				sb.WriteString("Direction: SHORT\n")
+			} else {
+				sb.WriteString(fmt.Sprintf("## Open position %s — entry %.6g, mark %.6g (%+.2f%%)%s\n", coin.symbol, p.EntryPrice, p.MarkPrice, pnl, held))
+				sb.WriteString("Direction: LONG\n")
+			}
 		}
 		if line := trendLine(coin.symbol, coin.bars); line != "" {
 			sb.WriteString(line + "\n")
@@ -417,9 +446,15 @@ func trendLine(name string, bars []market.Kline) string {
 		closes[i] = b.Close
 	}
 	last := closes[n-1]
-	ema := emaLast(closes, 50)
-	return fmt.Sprintf("%s daily close %.6g | 7d %+.1f%% | 30d %+.1f%% | %+.1f%% vs EMA50 | ATR14 %.1f%% of price",
-		name, last, (last/closes[n-8]-1)*100, (last/closes[n-31]-1)*100, (last/ema-1)*100, wilderATR(bars, 14)/last*100)
+	ema50 := emaLast(closes, 50)
+	ema200Part := ""
+	if n >= dailyTrendLongEMADays {
+		if ema200 := emaLast(closes, dailyTrendLongEMADays); ema200 > 0 {
+			ema200Part = fmt.Sprintf(" | EMA50 %+.1f%% vs EMA200", (ema50/ema200-1)*100)
+		}
+	}
+	return fmt.Sprintf("%s daily close %.6g | 7d %+.1f%% | 30d %+.1f%% | %+.1f%% vs EMA50%s | ATR14 %.1f%% of price",
+		name, last, (last/closes[n-8]-1)*100, (last/closes[n-31]-1)*100, (last/ema50-1)*100, ema200Part, wilderATR(bars, 14)/last*100)
 }
 
 // fundingLine reports the latest funding and where its 3-print mean sits in

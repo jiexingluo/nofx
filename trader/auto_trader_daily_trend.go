@@ -13,21 +13,23 @@ import (
 )
 
 // Rule-based daily trend following (risk_control.daily_trend). When enabled it
-// replaces the AI entirely:
-//   - entry: in the first EntryWindowHours after a daily close (00:00 UTC),
-//     go long any universe coin whose close beat every close of the prior
-//     BreakoutDays and sits above its TrendEMADays EMA — strongest breakout
-//     first, until MaxPositions are held in total;
-//   - size: the initial stop, ATRMultiple daily ATRs below the price, costs
-//     RiskPerTrade of equity;
-//   - exit: a resting stop order raised at every daily close to the highest
-//     daily close since entry minus ATRMultiple ATRs (never lowered), and a
-//     market close after MaxHoldDays. No take-profit.
+// replaces the AI trading loop with a V5 Three-Regime All-Weather Engine:
+//   - Bull regime (BTC > EMA50 & F&G < max_entry_fear_greed): in the first
+//     EntryWindowHours after a daily close (00:00 UTC), go long any universe
+//     coin whose close beat every close of the prior BreakoutDays and sits
+//     above its TrendEMADays EMA — strongest breakout first, until MaxPositions
+//     are held in total. Also immediately market-closes any open short
+//     positions on BTC > EMA50 ("bull_flip" protection).
+//   - Shallow Pullback (BTC <= EMA50 & BTC EMA50 >= EMA200): pause new
+//     directional entries while trailing stops manage existing positions.
+//   - Structural Death Cross (BTC < EMA50 & BTC EMA50 < EMA200): zero new
+//     altcoin breakout longs; when bear_regime == "short_majors" (and
+//     !disable_shorts & F&G >= short_min_fear_greed), scan ShortSymbols for
+//     short signals (pullback / breakdown / hybrid), filter deeply negative
+//     funding, and trail stops downward.
 //
-// This is the scheme tested in /tmp/bt/bt_1y.py on crs (see the strategy.go
-// comment on DailyTrend for the numbers). The 1-minute AI exits — drawdown
-// close, ATR-4h trail, profit lock — are off in this mode because they would
-// fight the daily stop.
+// The 1-minute AI exits — drawdown close, ATR-4h trail, profit lock — are off
+// in this mode because they would fight the daily chandelier stops.
 
 // dailyTrendMinNotional is the order value the exchange will accept. The
 // default is the 10 USDT that trader/binance's CheckMinNotional enforces on
@@ -43,19 +45,37 @@ const (
 	// Orders are sized this much above the floor: quantity is rounded to the
 	// exchange step, which cost up to 1% on 1000PEPE.
 	dailyTrendMinNotionalHeadroom = 1.05
-	// Enough history for the EMA's start-up bias to vanish ((49/51)^150 ≈ 0.2%).
-	dailyTrendKlineLimit = 200
-	// Minimum relative raise (0.1%) required before cancelling and replacing a
-	// resting stop, so exchange tick-size rounding never causes hourly churn
+	// Enough daily history for EMA200 start-up bias to vanish
+	// ((199/201)^498 ≈ 0.69%) while staying inside Binance's weight=2 tier (<500).
+	dailyTrendKlineLimit = 499
+	// Long-term macro EMA period for structural Death Cross detection.
+	dailyTrendLongEMADays = 200
+	// Short pullback EMA periods (EMA10 bounce rejection in EMA20 < EMA50 downtrend).
+	dailyTrendShortEMAFast = 10
+	dailyTrendShortEMAMid  = 20
+	// Number of recent funding prints fetched to sum trailing 24h daily funding
+	// (covers 8h, 4h, and 1h settlement intervals cleanly).
+	dailyTrendFundingHistoryLimit = 30
+	// Minimum relative stop move (0.1%) required before cancelling and replacing
+	// a resting stop, so exchange tick-size rounding never causes hourly churn
 	// (e.g. 19.152000 → 19.152017 cancelling and re-placing 19.152 every hour).
 	dailyTrendStopRaiseMinStep = 0.001
 	// Align daily-trend hourly cycles to 65 seconds past each UTC hour so the
 	// 00:00 UTC daily close is scanned at 00:01:05 UTC instead of drifting to
 	// restart-time minutes (e.g. :50 / :53).
 	dailyTrendCycleOffset = 65 * time.Second
-	// Skip chasing a daily breakout if live price has already jumped more than
-	// 1.0 daily ATR above the 00:00 UTC closing bar.
+	// Skip chasing a daily signal if live price has already moved more than
+	// 1.0 daily ATR past the 00:00 UTC closing bar in the trade's direction.
 	dailyTrendMaxChaseATR = 1.0
+)
+
+type dailyTrendRegime string
+
+const (
+	regimeBull            dailyTrendRegime = "bull"
+	regimeShallowPullback dailyTrendRegime = "shallow_pullback"
+	regimeDeathCross      dailyTrendRegime = "death_cross"
+	regimeUnknown         dailyTrendRegime = "unknown"
 )
 
 // dailyTrendConfig returns the daily trend rules (defaults filled in) and
@@ -102,72 +122,180 @@ func (at *AutoTrader) runDailyTrendCycle(ctx *kernel.Context, record *store.Deci
 		return b, nil
 	}
 
+	mode := bearRegimeMode(cfg)
+	hasOpenShort := false
+	for _, pos := range ctx.Positions {
+		if normalizeDailyTrendSide(pos.Side) == "short" {
+			hasOpenShort = true
+			break
+		}
+	}
+
+	var btcBars []market.Kline
+	var btcErr error
+	if mode != "off" || hasOpenShort {
+		btcBars, btcErr = bars("BTCUSDT")
+	}
+	bullFlip, btcLast, btcEMA := false, 0.0, 0.0
+	if btcErr == nil {
+		bullFlip, btcLast, btcEMA = isBTCBullFlip(btcBars, cfg.TrendEMADays)
+	}
+
+	// Track all symbols held at start of cycle across BOTH sides so we never
+	// hold long+short on the same symbol or flip sides in the same cycle.
 	held := make(map[string]bool, len(ctx.Positions))
-	longs := 0
+	activePositions := make([]kernel.PositionInfo, 0, len(ctx.Positions))
+	openShorts := 0
 	for _, pos := range ctx.Positions {
 		held[pos.Symbol] = true
-		if pos.Side != "long" {
-			logf("%s %s: not a long, left to its resting orders", pos.Symbol, pos.Side)
+		side := strings.ToLower(strings.TrimSpace(pos.Side))
+		if side != "long" && side != "short" {
+			logf("%s %s: unsupported position side, left to its resting orders", pos.Symbol, pos.Side)
+			activePositions = append(activePositions, pos)
 			continue
 		}
-		longs++
-		at.manageDailyTrendPosition(pos, cfg, now, bars, logf, record)
+		// Bull-flip protection runs on EVERY cycle (outside EntryWindowHours too)
+		// so a restart/outage during 00:00–04:00 UTC never leaves shorts open in a bull market.
+		if side == "short" && bullFlip {
+			logf("%s short: bull_flip (BTC close %.1f > EMA%d %.1f), closing at market",
+				pos.Symbol, btcLast, cfg.TrendEMADays, btcEMA)
+			if at.closeDailyTrendPosition(pos, fmt.Sprintf("bull_flip (BTC %.1f > EMA%d %.1f)", btcLast, cfg.TrendEMADays, btcEMA), logf, record) {
+				continue
+			}
+			activePositions = append(activePositions, pos)
+			openShorts++
+			continue
+		}
+		if at.manageDailyTrendPosition(pos, cfg, now, bars, logf, record) {
+			continue
+		}
+		activePositions = append(activePositions, pos)
+		if side == "short" {
+			openShorts++
+		}
 	}
 
 	if since := now.Sub(dayClose); since <= time.Duration(cfg.EntryWindowHours)*time.Hour {
-		btcBars, btcErr := bars("BTCUSDT")
-		if btcErr != nil && bearRegimeMode(cfg) != "off" {
-			logf("BTC daily bars unavailable (%v), bear_regime=%s unthrottled this cycle", btcErr, bearRegimeMode(cfg))
-		}
-		effMaxPos, effRisk, paused, bearNote := effectiveDailyTrendLimits(cfg, btcBars)
-		if bearNote != "" {
-			logf("%s", bearNote)
-		}
-
-		// Quantitative extreme-greed sentiment brake (e.g. Fear & Greed >= 75).
-		if !paused && cfg.MaxEntryFearGreed > 0 {
-			if fg, err := market.FetchFearGreedHistory(1); err == nil && len(fg) > 0 {
-				if isExtremeGreedBlocked(cfg.MaxEntryFearGreed, fg[len(fg)-1].Value) {
-					paused = true
-					logf("extreme greed brake (Fear & Greed %d %s >= %d): new entries paused",
-						fg[len(fg)-1].Value, fg[len(fg)-1].Label, cfg.MaxEntryFearGreed)
-				}
-			} else if err != nil {
-				logf("Fear & Greed unavailable (%v), extreme-greed brake skipped this cycle", err)
-			}
-		}
-
 		var cands []dailyCandidate
 		var minNotionals map[string]float64
-		if !paused {
-			symbols, mn := resolveDailyTrendUniverse(cfg, logf)
-			minNotionals = mn
-			cands = at.findDailyBreakouts(cfg, symbols, dayClose, held, bars, logf)
+		effMaxPos, effRisk, paused := cfg.MaxPositions, cfg.RiskPerTrade, false
+		entrySlots := 0
+
+		if mode == "short_majors" {
+			if btcErr != nil {
+				paused = true
+				logf("BTC daily bars unavailable (%v), short_majors regime paused safely this cycle", btcErr)
+			} else {
+				regime, last, emaFast, ema200, ok := classifyDailyTrendRegime(btcBars, cfg.TrendEMADays)
+				if !ok {
+					paused = true
+					logf("BTC daily bars insufficient for EMA%d (%d < %d), short_majors regime paused safely",
+						dailyTrendLongEMADays, len(btcBars), dailyTrendLongEMADays)
+				} else {
+					switch regime {
+					case regimeBull:
+						logf("BTC bull regime (close %.1f > EMA%d %.1f, EMA%d %.1f): long breakout engine active",
+							last, cfg.TrendEMADays, emaFast, dailyTrendLongEMADays, ema200)
+						if cfg.MaxEntryFearGreed > 0 {
+							if fg, err := market.FetchFearGreedHistory(1); err == nil && len(fg) > 0 {
+								if isExtremeGreedBlocked(cfg.MaxEntryFearGreed, fg[len(fg)-1].Value) {
+									paused = true
+									logf("extreme greed brake (Fear & Greed %d %s >= %d): new entries paused",
+										fg[len(fg)-1].Value, fg[len(fg)-1].Label, cfg.MaxEntryFearGreed)
+								}
+							} else if err != nil {
+								logf("Fear & Greed unavailable (%v), extreme-greed brake skipped this cycle", err)
+							}
+						}
+						if !paused {
+							symbols, mn := resolveDailyTrendUniverse(cfg, logf)
+							minNotionals = mn
+							cands = at.findDailyBreakouts(cfg, symbols, dayClose, held, bars, logf)
+							entrySlots = effMaxPos - len(activePositions)
+						}
+					case regimeShallowPullback:
+						paused = true
+						logf("BTC shallow pullback (close %.1f <= EMA%d %.1f, EMA%d >= EMA%d %.1f): new entries paused",
+							last, cfg.TrendEMADays, emaFast, cfg.TrendEMADays, dailyTrendLongEMADays, ema200)
+					case regimeDeathCross:
+						logf("BTC death-cross bear regime (close %.1f < EMA%d %.1f < EMA%d %.1f): long breakouts disabled, short_majors active",
+							last, cfg.TrendEMADays, emaFast, dailyTrendLongEMADays, ema200)
+						if at.shortsDisabled() {
+							paused = true
+							logf("short_majors blocked: %s", shortsDisabledReason)
+						} else if cfg.ShortMinFearGreed > 0 {
+							fg, err := market.FetchFearGreedHistory(1)
+							if err != nil || len(fg) == 0 {
+								paused = true
+								logf("Fear & Greed unavailable (%v), short entries paused safely this cycle", err)
+							} else if isExtremeFearShortBlocked(cfg.ShortMinFearGreed, fg[len(fg)-1].Value) {
+								paused = true
+								logf("extreme fear capitulation brake (Fear & Greed %d %s < %d): new short entries paused",
+									fg[len(fg)-1].Value, fg[len(fg)-1].Label, cfg.ShortMinFearGreed)
+							}
+						}
+						if !paused {
+							minNotionals = resolveDailyTrendMinNotionals(cfg, logf)
+							cands = at.findDailyShortSignals(cfg, dayClose, now, held, bars, market.FetchFundingHistory, logf)
+							entrySlots = shortEntrySlots(cfg, len(activePositions), openShorts)
+						}
+					}
+				}
+			}
+		} else {
+			if btcErr != nil && mode != "off" {
+				logf("BTC daily bars unavailable (%v), bear_regime=%s unthrottled this cycle", btcErr, mode)
+			}
+			var bearNote string
+			effMaxPos, effRisk, paused, bearNote = effectiveDailyTrendLimits(cfg, btcBars)
+			if bearNote != "" {
+				logf("%s", bearNote)
+			}
+
+			// Quantitative extreme-greed sentiment brake (e.g. Fear & Greed >= 75).
+			if !paused && cfg.MaxEntryFearGreed > 0 {
+				if fg, err := market.FetchFearGreedHistory(1); err == nil && len(fg) > 0 {
+					if isExtremeGreedBlocked(cfg.MaxEntryFearGreed, fg[len(fg)-1].Value) {
+						paused = true
+						logf("extreme greed brake (Fear & Greed %d %s >= %d): new entries paused",
+							fg[len(fg)-1].Value, fg[len(fg)-1].Label, cfg.MaxEntryFearGreed)
+					}
+				} else if err != nil {
+					logf("Fear & Greed unavailable (%v), extreme-greed brake skipped this cycle", err)
+				}
+			}
+
+			if !paused {
+				symbols, mn := resolveDailyTrendUniverse(cfg, logf)
+				minNotionals = mn
+				cands = at.findDailyBreakouts(cfg, symbols, dayClose, held, bars, logf)
+				entrySlots = effMaxPos - len(activePositions)
+			}
 		}
 
 		// One AI review per daily close; cached verdicts stay active across all
 		// hourly retries in the entry window so rejected/weighted candidates keep
 		// their exact AI decision on subsequent hours.
 		var weights map[string]float64
-		if mode := dailyReviewMode(cfg); mode != reviewOff && (len(cands) > 0 || longs > 0) {
+		if reviewMode := dailyReviewMode(cfg); reviewMode != reviewOff && (len(cands) > 0 || len(activePositions) > 0) {
 			freshReview := false
 			if at.dailyReviewedClose != dayClose.UnixMilli() {
-				if verdicts := at.reviewDailyTrend(mode, cands, ctx.Positions, bars, logf, record); verdicts != nil {
+				if verdicts := at.reviewDailyTrend(reviewMode, cands, activePositions, bars, logf, record); verdicts != nil {
 					at.dailyReviewedClose = dayClose.UnixMilli()
 					at.dailyReviewedVerdicts = verdicts
 					freshReview = true
 				}
 			}
 			if at.dailyReviewedClose == dayClose.UnixMilli() && len(at.dailyReviewedVerdicts) > 0 {
-				switch mode {
+				switch reviewMode {
 				case reviewEnforce:
-					positionsForAction := ctx.Positions
+					positionsForAction := activePositions
 					if !freshReview {
 						positionsForAction = nil
 					}
 					cands = at.applyReviewVerdicts(cands, positionsForAction, at.dailyReviewedVerdicts, logf, record)
 				case reviewWeighted:
-					positionsForAction := ctx.Positions
+					positionsForAction := activePositions
 					if !freshReview {
 						positionsForAction = nil
 					}
@@ -179,7 +307,7 @@ func (at *AutoTrader) runDailyTrendCycle(ctx *kernel.Context, record *store.Deci
 			effCfg := cfg
 			effCfg.MaxPositions = effMaxPos
 			effCfg.RiskPerTrade = effRisk
-			at.openDailyBreakouts(ctx, effCfg, cfg.RiskPerTrade, minNotionals, weights, cands, logf, record)
+			at.openDailyBreakouts(ctx, effCfg, cfg.RiskPerTrade, entrySlots, minNotionals, weights, cands, logf, record)
 		}
 	} else {
 		logf("no entries: %.1fh since the %s close, window is %dh", since.Hours(), dayClose.Format("2006-01-02"), cfg.EntryWindowHours)
@@ -192,77 +320,100 @@ func (at *AutoTrader) runDailyTrendCycle(ctx *kernel.Context, record *store.Deci
 	return nil
 }
 
-// manageDailyTrendPosition enforces max hold and ratchets the chandelier stop.
+// manageDailyTrendPosition enforces max hold and ratchets the chandelier stop
+// for both long and short positions. Returns true if the position was closed.
 func (at *AutoTrader) manageDailyTrendPosition(pos kernel.PositionInfo, cfg store.DailyTrendConfig, now time.Time,
-	bars func(string) ([]market.Kline, error), logf func(string, ...interface{}), record *store.DecisionRecord) {
+	bars func(string) ([]market.Kline, error), logf func(string, ...interface{}), record *store.DecisionRecord) bool {
 	entryMs := pos.UpdateTime // entry time from trader_positions when known
 	if entryMs > 0 && now.Sub(time.UnixMilli(entryMs)) >= time.Duration(cfg.MaxHoldDays)*24*time.Hour {
-		logf("%s: held %d days (max %d), closing at market", pos.Symbol, int(now.Sub(time.UnixMilli(entryMs)).Hours()/24), cfg.MaxHoldDays)
-		at.closeDailyTrendPosition(pos, "max hold reached", logf, record)
-		return
+		logf("%s %s: held %d days (max %d), closing at market",
+			pos.Symbol, normalizeDailyTrendSide(pos.Side), int(now.Sub(time.UnixMilli(entryMs)).Hours()/24), cfg.MaxHoldDays)
+		return at.closeDailyTrendPosition(pos, "max hold reached", logf, record)
 	}
-	at.updateDailyTrendStop(pos, cfg.ATRDays, cfg.ATRMultiple, "daily stop", bars, logf, record)
+	atrMult := dailyTrendATRMultipleForSide(cfg, pos.Side)
+	return at.updateDailyTrendStop(pos, cfg.ATRDays, atrMult, "daily stop", bars, logf, record)
 }
 
 func (at *AutoTrader) updateDailyTrendStop(pos kernel.PositionInfo, atrDays int, atrMult float64, label string,
-	bars func(string) ([]market.Kline, error), logf func(string, ...interface{}), record *store.DecisionRecord) {
+	bars func(string) ([]market.Kline, error), logf func(string, ...interface{}), record *store.DecisionRecord) bool {
+	side := normalizeDailyTrendSide(pos.Side)
 	b, err := bars(pos.Symbol)
 	if err != nil || len(b) <= atrDays {
-		logf("%s: daily bars unavailable (%v), resting stop left as is", pos.Symbol, err)
-		return
+		logf("%s %s: daily bars unavailable (%v), resting stop left as is", pos.Symbol, side, err)
+		return false
 	}
 	atr := wilderATR(b, atrDays)
-	candidate := chandelierStop(b, pos.UpdateTime, pos.EntryPrice, atr, atrMult)
-	current, found, err := at.restingStopPrice(pos.Symbol, "long")
+	if atr <= 0 {
+		logf("%s %s: zero ATR, resting stop left as is", pos.Symbol, side)
+		return false
+	}
+	candidate := chandelierStopForSide(side, b, pos.UpdateTime, pos.EntryPrice, atr, atrMult)
+	current, found, err := at.restingStopPrice(pos.Symbol, side)
 	if err != nil {
-		logf("%s: could not read open orders (%v), stop left as is this cycle", pos.Symbol, err)
-		return
+		logf("%s %s: could not read open orders (%v), stop left as is this cycle", pos.Symbol, side, err)
+		return false
 	}
-	if !shouldRaiseDailyStop(current, candidate, found) {
-		return // stops only ever move up, and ignore sub-tick rounding noise
+	if !shouldTightenDailyStop(side, current, candidate, found) {
+		return false // stops only tighten in the position's favor, ignoring sub-tick rounding noise
 	}
-	if candidate >= pos.MarkPrice {
-		logf("%s: wanted %s %.6f is at/above mark %.6f, closing at market", pos.Symbol, label, candidate, pos.MarkPrice)
-		at.closeDailyTrendPosition(pos, label+" already crossed", logf, record)
-		return
+	if stopWouldTriggerNow(side, candidate, pos.MarkPrice) {
+		if side == "short" {
+			logf("%s short: wanted %s %.6f is at/below mark %.6f, closing at market", pos.Symbol, label, candidate, pos.MarkPrice)
+		} else {
+			logf("%s: wanted %s %.6f is at/above mark %.6f, closing at market", pos.Symbol, label, candidate, pos.MarkPrice)
+		}
+		return at.closeDailyTrendPosition(pos, label+" already crossed", logf, record)
 	}
 	if found {
 		if err := at.trader.CancelStopLossOrders(pos.Symbol); err != nil {
-			logf("%s: could not cancel the old stop (%v), keeping it", pos.Symbol, err)
-			return
+			logf("%s %s: could not cancel the old stop (%v), keeping it", pos.Symbol, side, err)
+			return false
 		}
 	}
-	if err := at.trader.SetStopLoss(pos.Symbol, "LONG", pos.Quantity, candidate); err != nil {
-		logf("%s: failed to place stop %.6f (%v), position unprotected until next cycle", pos.Symbol, candidate, err)
-		return
+	if err := at.trader.SetStopLoss(pos.Symbol, strings.ToUpper(side), pos.Quantity, candidate); err != nil {
+		logf("%s %s: failed to place stop %.6f (%v), position unprotected until next cycle", pos.Symbol, side, candidate, err)
+		return false
 	}
-	logf("%s: %s %.6f → %.6f (best close since entry − %.1f×ATR %.6f)", pos.Symbol, label, current, candidate, atrMult, atr)
-}
-
-func (at *AutoTrader) closeDailyTrendPosition(pos kernel.PositionInfo, why string, logf func(string, ...interface{}), record *store.DecisionRecord) {
-	action := store.DecisionAction{Action: "close_long", Symbol: pos.Symbol, Quantity: pos.Quantity, Price: pos.MarkPrice,
-		Reasoning: "daily trend: " + why, Timestamp: time.Now().UTC()}
-	if err := at.emergencyClosePosition(pos.Symbol, "long"); err != nil {
-		logf("%s: market close failed: %v", pos.Symbol, err)
-		action.Error = err.Error()
+	if side == "short" {
+		logf("%s short: %s %.6f → %.6f (best low close since entry + %.1f×ATR %.6f)", pos.Symbol, label, current, candidate, atrMult, atr)
 	} else {
-		action.Success = true
+		logf("%s: %s %.6f → %.6f (best close since entry − %.1f×ATR %.6f)", pos.Symbol, label, current, candidate, atrMult, atr)
 	}
-	record.Decisions = append(record.Decisions, action)
+	return false
 }
 
-// dailyCandidate is one breakout at the latest daily close.
+func (at *AutoTrader) closeDailyTrendPosition(pos kernel.PositionInfo, why string, logf func(string, ...interface{}), record *store.DecisionRecord) bool {
+	side := normalizeDailyTrendSide(pos.Side)
+	actionName := "close_long"
+	if side == "short" {
+		actionName = "close_short"
+	}
+	action := store.DecisionAction{Action: actionName, Symbol: pos.Symbol, Quantity: pos.Quantity, Price: pos.MarkPrice,
+		Reasoning: "daily trend: " + why, Timestamp: time.Now().UTC()}
+	if err := at.emergencyClosePosition(pos.Symbol, side); err != nil {
+		logf("%s %s: market close failed: %v", pos.Symbol, side, err)
+		action.Error = err.Error()
+		record.Decisions = append(record.Decisions, action)
+		return false
+	}
+	action.Success = true
+	record.Decisions = append(record.Decisions, action)
+	return true
+}
+
+// dailyCandidate is one long breakout or short bear-regime signal at the latest daily close.
 type dailyCandidate struct {
 	symbol     string
+	side       string  // "long" (default when empty) or "short"
 	closePrice float64 // the 00:00 UTC closed daily bar price (reference for chase guard)
-	strength   float64 // how far the close cleared the prior high
-	score      float64 // volatility-adjusted breakout strength (strength / ATR%)
+	strength   float64 // raw signal strength fraction
+	score      float64 // volatility-adjusted signal strength (strength / ATR%)
 	atr        float64
 	reason     string
 }
 
-// findDailyBreakouts returns this close's breakouts among coins not held and
-// not already traded off this close, ranked by volatility-adjusted breakout
+// findDailyBreakouts returns this close's long breakouts among coins not held
+// and not already traded off this close, ranked by volatility-adjusted breakout
 // strength (ATR units above the prior high) descending.
 func (at *AutoTrader) findDailyBreakouts(cfg store.DailyTrendConfig, symbols []string, dayClose time.Time, held map[string]bool,
 	bars func(string) ([]market.Kline, error), logf func(string, ...interface{})) []dailyCandidate {
@@ -289,7 +440,7 @@ func (at *AutoTrader) findDailyBreakouts(cfg store.DailyTrendConfig, symbols []s
 			last := closes[len(closes)-1]
 			atr := wilderATR(b, cfg.ATRDays)
 			score := dailyBreakoutScore(strength, last, atr)
-			found = append(found, dailyCandidate{symbol: sym, closePrice: last, strength: strength, score: score, atr: atr,
+			found = append(found, dailyCandidate{symbol: sym, side: "long", closePrice: last, strength: strength, score: score, atr: atr,
 				reason: fmt.Sprintf("daily close %.6f > %d-day high %.6f (+%.2f%%, %.2f×ATR) and above EMA%d",
 					last, cfg.BreakoutDays, last/(1+strength), 100*strength, score, cfg.TrendEMADays)})
 		}
@@ -306,22 +457,102 @@ func (at *AutoTrader) findDailyBreakouts(cfg store.DailyTrendConfig, symbols []s
 	return found
 }
 
+// findDailyShortSignals scans cfg.ShortSymbols for Death-Cross short entries
+// according to cfg.ShortEntryMode, filtering out coins whose trailing 24h
+// funding rate is below cfg.ShortMaxNegDailyFunding.
+func (at *AutoTrader) findDailyShortSignals(cfg store.DailyTrendConfig, dayClose, now time.Time, held map[string]bool,
+	bars func(string) ([]market.Kline, error),
+	fetchFunding func(symbol string, limit int) ([]market.FundingPoint, error),
+	logf func(string, ...interface{})) []dailyCandidate {
+	var found []dailyCandidate
+	lastExit := at.lastExitBySymbol()
+	closeMs := dayClose.UnixMilli()
+	entryMode := shortEntryMode(cfg)
+	seen := make(map[string]bool, len(cfg.ShortSymbols))
+	for _, rawSym := range cfg.ShortSymbols {
+		sym := strings.ToUpper(strings.TrimSpace(rawSym))
+		if sym == "" || seen[sym] {
+			continue
+		}
+		seen[sym] = true
+		if held[sym] || lastExit[sym] >= closeMs {
+			continue // held (long or short), or already traded off this close
+		}
+		b, err := bars(sym)
+		if err != nil {
+			logf("%s: daily bars unavailable: %v", sym, err)
+			continue
+		}
+		if len(b) == 0 || b[len(b)-1].CloseTime < closeMs-1 {
+			continue // the bar for this close is not in yet
+		}
+		ok, strength, kind, detail := dailyShortSignal(b, entryMode, cfg.BreakoutDays, cfg.TrendEMADays)
+		if !ok {
+			continue
+		}
+		if cfg.ShortMaxNegDailyFunding < 0 && fetchFunding != nil {
+			pts, ferr := fetchFunding(sym, dailyTrendFundingHistoryLimit)
+			if ferr != nil {
+				logf("%s: funding history unavailable (%v), skipping short this cycle", sym, ferr)
+				continue
+			}
+			dailyFund, fundOK := trailingDailyFundingRate(pts, now)
+			if !fundOK {
+				logf("%s: trailing 24h funding unavailable, skipping short this cycle", sym)
+				continue
+			}
+			if isShortFundingBlocked(dailyFund, cfg.ShortMaxNegDailyFunding) {
+				logf("%s: short %s skipped, 24h funding %.4f%% < floor %.4f%%",
+					sym, kind, dailyFund*100, cfg.ShortMaxNegDailyFunding*100)
+				continue
+			}
+		}
+		last := b[len(b)-1].Close
+		atr := wilderATR(b, cfg.ATRDays)
+		score := dailyBreakoutScore(strength, last, atr)
+		found = append(found, dailyCandidate{
+			symbol:     sym,
+			side:       "short",
+			closePrice: last,
+			strength:   strength,
+			score:      score,
+			atr:        atr,
+			reason:     fmt.Sprintf("short %s: %s (%.2f×ATR)", kind, detail, score),
+		})
+	}
+	if len(found) == 0 {
+		logf("no short signal (%s) at the %s close", entryMode, dayClose.Format("2006-01-02"))
+	}
+	// Rank short signals by raw breakdown/weakness depth (strength = 1 - close/low20
+	// for breakdown) descending, tie-breaking by ATR-normalized score descending,
+	// matching the V5 backtest specification.
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].strength != found[j].strength {
+			return found[i].strength > found[j].strength
+		}
+		return found[i].score > found[j].score
+	})
+	return found
+}
+
 // openDailyBreakouts fills free slots with the candidates, in order.
 // Optional per-symbol weights (from AI weighted review) scale RiskPerTrade.
 // baseRisk is the unthrottled config RiskPerTrade used to bound min-notional
 // floor top-ups so small accounts are not locked out during bear throttling.
 func (at *AutoTrader) openDailyBreakouts(ctx *kernel.Context, cfg store.DailyTrendConfig, baseRisk float64,
-	minNotionals map[string]float64, weights map[string]float64, cands []dailyCandidate,
+	slots int, minNotionals map[string]float64, weights map[string]float64, cands []dailyCandidate,
 	logf func(string, ...interface{}), record *store.DecisionRecord) {
 	if len(cands) == 0 {
 		return
 	}
-	slots := cfg.MaxPositions - len(ctx.Positions)
+	if slots < 0 {
+		slots = 0
+	}
 	available := ctx.Account.AvailableBalance
 	for _, c := range cands {
+		side := normalizeDailyTrendSide(c.side)
 		if slots <= 0 {
-			logf("%s: breakout (+%.2f%% over the %d-day high) skipped, %d of %d positions in use",
-				c.symbol, 100*c.strength, cfg.BreakoutDays, cfg.MaxPositions-slots, cfg.MaxPositions)
+			logf("%s %s: signal skipped, no free position slots remaining", c.symbol, side)
 			continue
 		}
 		symCfg := cfg
@@ -335,26 +566,27 @@ func (at *AutoTrader) openDailyBreakouts(ctx *kernel.Context, cfg store.DailyTre
 			}
 		}
 		maxFloorRisk := dailyTrendFloorRiskCap(baseRisk, symCfg.RiskPerTrade, aiWeight)
-		if at.openDailyTrendPosition(c.symbol, c.closePrice, c.atr, reason, symCfg, maxFloorRisk, minNotionals, ctx.Account.TotalEquity, &available, logf, record) {
+		if at.openDailyTrendPosition(c.symbol, side, c.closePrice, c.atr, reason, symCfg, maxFloorRisk, minNotionals, ctx.Account.TotalEquity, &available, logf, record) {
 			slots--
 		}
 	}
 }
 
 // applyReviewVerdicts acts on the AI's verdicts in enforce mode: rejected
-// candidates are dropped and "exit" positions are closed at market.
+// candidates are dropped and "exit" positions (long or short) are closed at market.
 func (at *AutoTrader) applyReviewVerdicts(cands []dailyCandidate, positions []kernel.PositionInfo, verdicts map[string]reviewVerdict,
 	logf func(string, ...interface{}), record *store.DecisionRecord) []dailyCandidate {
 	kept := cands[:0]
 	for _, c := range cands {
 		if v, ok := verdicts[c.symbol]; ok && v.Action == "reject" {
-			logf("%s: breakout dropped by the AI review: %s", c.symbol, v.Reasoning)
+			logf("%s %s: signal dropped by the AI review: %s", c.symbol, normalizeDailyTrendSide(c.side), v.Reasoning)
 			continue
 		}
 		kept = append(kept, c)
 	}
 	for _, p := range positions {
-		if v, ok := verdicts[p.Symbol]; ok && p.Side == "long" && v.Action == "exit" {
+		side := strings.ToLower(strings.TrimSpace(p.Side))
+		if v, ok := verdicts[p.Symbol]; ok && (side == "long" || side == "short") && v.Action == "exit" {
 			at.closeDailyTrendPosition(p, "AI review exit: "+v.Reasoning, logf, record)
 		}
 	}
@@ -364,7 +596,8 @@ func (at *AutoTrader) applyReviewVerdicts(cands []dailyCandidate, positions []ke
 // applyWeightedReviewVerdicts applies graded sentiment/news weights in
 // "weighted" mode: high-confidence rejects drop candidates, lower-confidence
 // rejects or cautions halve size (0.5x), boosts raise size (1.25x), and open
-// positions either tighten stops (2xATR) or close on high-confidence exits.
+// positions (long or short) either tighten stops (2xATR) or close on
+// high-confidence exits.
 func (at *AutoTrader) applyWeightedReviewVerdicts(cands []dailyCandidate, positions []kernel.PositionInfo,
 	verdicts map[string]reviewVerdict, bars func(string) ([]market.Kline, error), cfg store.DailyTrendConfig,
 	logf func(string, ...interface{}), record *store.DecisionRecord) ([]dailyCandidate, map[string]float64) {
@@ -378,37 +611,40 @@ func (at *AutoTrader) applyWeightedReviewVerdicts(cands []dailyCandidate, positi
 		}
 		w, drop, downgraded := weightedCandidateOutcome(v)
 		if drop {
-			logf("%s: breakout vetoed by AI weighted review (%s %d%%): %s", c.symbol, v.Action, v.Confidence, v.Reasoning)
+			logf("%s %s: signal vetoed by AI weighted review (%s %d%%): %s",
+				c.symbol, normalizeDailyTrendSide(c.side), v.Action, v.Confidence, v.Reasoning)
 			continue
 		}
 		if downgraded {
-			logf("%s: AI reject (%d%% < %d%%) downgraded to %.2fx caution weight: %s",
-				c.symbol, v.Confidence, weightedRejectMinConfidence, w, v.Reasoning)
+			logf("%s %s: AI reject (%d%% < %d%%) downgraded to %.2fx caution weight: %s",
+				c.symbol, normalizeDailyTrendSide(c.side), v.Confidence, weightedRejectMinConfidence, w, v.Reasoning)
 		} else if w != 1.0 {
-			logf("%s: AI weighted review applied %.2fx weight (%s %d%%): %s", c.symbol, w, v.Action, v.Confidence, v.Reasoning)
+			logf("%s %s: AI weighted review applied %.2fx weight (%s %d%%): %s",
+				c.symbol, normalizeDailyTrendSide(c.side), w, v.Action, v.Confidence, v.Reasoning)
 		}
 		weights[c.symbol] = w
 		kept = append(kept, c)
 	}
-	tightMult := math.Min(cfg.ATRMultiple, weightedTightStopATRMultiple)
 	for _, p := range positions {
-		if p.Side != "long" {
+		side := strings.ToLower(strings.TrimSpace(p.Side))
+		if side != "long" && side != "short" {
 			continue
 		}
 		v, ok := verdicts[p.Symbol]
 		if !ok {
 			continue
 		}
+		tightMult := math.Min(dailyTrendATRMultipleForSide(cfg, side), weightedTightStopATRMultiple)
 		closeNow, tighten, downgraded := weightedPositionOutcome(v)
 		switch {
 		case closeNow:
 			at.closeDailyTrendPosition(p, fmt.Sprintf("AI weighted exit (%d%%): %s", v.Confidence, v.Reasoning), logf, record)
 		case tighten:
 			if downgraded {
-				logf("%s: AI exit (%d%% < %d%%) downgraded to %.1f×ATR stop tighten: %s",
-					p.Symbol, v.Confidence, weightedExitMinConfidence, tightMult, v.Reasoning)
+				logf("%s %s: AI exit (%d%% < %d%%) downgraded to %.1f×ATR stop tighten: %s",
+					p.Symbol, side, v.Confidence, weightedExitMinConfidence, tightMult, v.Reasoning)
 			} else {
-				logf("%s: AI review tightening stop to %.1f×ATR (%d%%): %s", p.Symbol, tightMult, v.Confidence, v.Reasoning)
+				logf("%s %s: AI review tightening stop to %.1f×ATR (%d%%): %s", p.Symbol, side, tightMult, v.Confidence, v.Reasoning)
 			}
 			at.updateDailyTrendStop(p, cfg.ATRDays, tightMult, "AI-tightened stop", bars, logf, record)
 		}
@@ -420,11 +656,28 @@ func isExtremeGreedBlocked(maxFearGreed, currentValue int) bool {
 	return maxFearGreed > 0 && currentValue >= maxFearGreed
 }
 
-// isIntradayChaseTooFar blocks chasing a breakout when live price has already
-// surged more than dailyTrendMaxChaseATR (1.0 daily ATR) above the 00:00 UTC
-// closing bar (e.g. FIGHTUSDT +28.2% / +2.72xATR after a 50m delay).
+func isExtremeFearShortBlocked(minFearGreed, currentValue int) bool {
+	return minFearGreed > 0 && currentValue < minFearGreed
+}
+
+// isIntradayChaseTooFar blocks chasing a long breakout when live price has
+// already surged more than dailyTrendMaxChaseATR (1.0 daily ATR) above the
+// 00:00 UTC closing bar (e.g. FIGHTUSDT +28.2% / +2.72xATR after a 50m delay).
 func isIntradayChaseTooFar(livePrice, dailyClose, atr float64) bool {
-	return dailyClose > 0 && atr > 0 && (livePrice-dailyClose) > dailyTrendMaxChaseATR*atr
+	return isIntradayChaseTooFarForSide("long", livePrice, dailyClose, atr)
+}
+
+// isIntradayChaseTooFarForSide blocks chasing a daily signal in either direction:
+// for longs, surging >1.0×ATR above daily close; for shorts, plunging >1.0×ATR
+// below daily close.
+func isIntradayChaseTooFarForSide(side string, livePrice, dailyClose, atr float64) bool {
+	if dailyClose <= 0 || atr <= 0 {
+		return false
+	}
+	if normalizeDailyTrendSide(side) == "short" {
+		return (dailyClose - livePrice) > dailyTrendMaxChaseATR*atr
+	}
+	return (livePrice - dailyClose) > dailyTrendMaxChaseATR*atr
 }
 
 // nextAlignedCycleDelay returns how long to sleep so the next cycle lands at
@@ -442,37 +695,55 @@ func nextAlignedCycleDelay(now time.Time, interval, offset time.Duration) time.D
 	return next.Sub(nowUTC)
 }
 
-func (at *AutoTrader) openDailyTrendPosition(symbol string, dailyClose, atr float64, reason string, cfg store.DailyTrendConfig,
+func (at *AutoTrader) openDailyTrendPosition(symbol, side string, dailyClose, atr float64, reason string, cfg store.DailyTrendConfig,
 	maxFloorRisk float64, minNotionals map[string]float64, equity float64, available *float64, logf func(string, ...interface{}), record *store.DecisionRecord) bool {
+	side = normalizeDailyTrendSide(side)
+	atrMult := dailyTrendATRMultipleForSide(cfg, side)
+
 	price, err := at.trader.GetMarketPrice(symbol)
 	if err != nil || price <= 0 || atr <= 0 {
-		logf("%s: no price/ATR (price %.6f, atr %.6f, err %v), skipped", symbol, price, atr, err)
+		logf("%s %s: no price/ATR (price %.6f, atr %.6f, err %v), skipped", symbol, side, price, atr, err)
 		return false
 	}
-	if isIntradayChaseTooFar(price, dailyClose, atr) {
-		logf("%s: price %.6f already +%.1f%% (+%.2f×ATR) above daily close %.6f, skipping chase",
-			symbol, price, 100*(price/dailyClose-1), (price-dailyClose)/atr, dailyClose)
+	if isIntradayChaseTooFarForSide(side, price, dailyClose, atr) {
+		if side == "short" {
+			logf("%s short: price %.6f already %.1f%% (-%.2f×ATR) below daily close %.6f, skipping chase",
+				symbol, price, 100*(price/dailyClose-1), (dailyClose-price)/atr, dailyClose)
+		} else {
+			logf("%s: price %.6f already +%.1f%% (+%.2f×ATR) above daily close %.6f, skipping chase",
+				symbol, price, 100*(price/dailyClose-1), (price-dailyClose)/atr, dailyClose)
+		}
 		return false
 	}
-	stop := price - cfg.ATRMultiple*atr
-	if stop <= 0 {
-		logf("%s: stop %.6f would be below zero, skipped", symbol, stop)
-		return false
+
+	var stop float64
+	if side == "short" {
+		stop = price + atrMult*atr
+		if stop <= price {
+			logf("%s short: stop %.6f must be above price %.6f, skipped", symbol, stop, price)
+			return false
+		}
+	} else {
+		stop = price - atrMult*atr
+		if stop <= 0 || stop >= price {
+			logf("%s: stop %.6f would be invalid (price %.6f), skipped", symbol, stop, price)
+			return false
+		}
 	}
 
 	minNotional := symbolDailyTrendMinNotional(symbol, minNotionals)
 	floor := minNotional * dailyTrendMinNotionalHeadroom
-	rawNotional := dailyTrendNotional(equity, cfg.RiskPerTrade, price, atr, cfg.ATRMultiple)
-	notional, ok := dailyTrendSizedNotionalWithCap(equity, cfg.RiskPerTrade, maxFloorRisk, price, atr, cfg.ATRMultiple, minNotional)
+	rawNotional := dailyTrendNotional(equity, cfg.RiskPerTrade, price, atr, atrMult)
+	notional, ok := dailyTrendSizedNotionalWithCap(equity, cfg.RiskPerTrade, maxFloorRisk, price, atr, atrMult, minNotional)
 	if !ok {
-		logf("%s: breakout, but %.2f USDT at %.1f%% risk is under the %.2f USDT floor and topping up would risk %.2f%% (cap %.1f%%), skipped",
-			symbol, rawNotional, 100*cfg.RiskPerTrade,
-			floor, 100*floor*(cfg.ATRMultiple*atr/price)/equity, 100*maxFloorRisk)
+		logf("%s %s: signal skipped, %.2f USDT at %.1f%% risk is under the %.2f USDT floor and topping up would risk %.2f%% (cap %.1f%%)",
+			symbol, side, rawNotional, 100*cfg.RiskPerTrade,
+			floor, 100*floor*(atrMult*atr/price)/equity, 100*maxFloorRisk)
 		return false
 	}
 	if rawNotional < floor {
-		logf("%s: %.2f USDT at %.1f%% risk is under the exchange minimum, opening at %.2f USDT instead",
-			symbol, rawNotional, 100*cfg.RiskPerTrade, notional)
+		logf("%s %s: %.2f USDT at %.1f%% risk is under the exchange minimum, opening at %.2f USDT instead",
+			symbol, side, rawNotional, 100*cfg.RiskPerTrade, notional)
 	}
 	if capped, wasCapped := at.enforcePositionValueRatio(notional, equity, symbol); wasCapped {
 		notional = capped
@@ -482,7 +753,7 @@ func (at *AutoTrader) openDailyTrendPosition(symbol string, dailyClose, atr floa
 	if affordable := *available / marginFactor * positionSizeSafetyFactor; notional > affordable {
 		notional = affordable
 		if notional < minNotional {
-			logf("%s: only %.2f USDT margin available, under the %.0f USDT order minimum, skipped", symbol, notional, minNotional)
+			logf("%s %s: only %.2f USDT margin available, under the %.0f USDT order minimum, skipped", symbol, side, notional, minNotional)
 			return false
 		}
 	}
@@ -491,38 +762,67 @@ func (at *AutoTrader) openDailyTrendPosition(symbol string, dailyClose, atr floa
 		// Quantity rounding to the exchange step can land under the floor.
 		quantity = notional * dailyTrendMinNotionalHeadroom / price
 	}
-	action := store.DecisionAction{Action: "open_long", Symbol: symbol, Quantity: quantity, Leverage: leverage, Price: price,
+
+	actionName := "open_long"
+	posSide := "LONG"
+	if side == "short" {
+		actionName = "open_short"
+		posSide = "SHORT"
+	}
+	action := store.DecisionAction{Action: actionName, Symbol: symbol, Quantity: quantity, Leverage: leverage, Price: price,
 		StopLoss: stop, Reasoning: "daily trend: " + reason, Timestamp: time.Now().UTC()}
 	defer func() { record.Decisions = append(record.Decisions, action) }()
 
 	if err := at.trader.SetMarginMode(symbol, at.config.IsCrossMargin); err != nil {
-		logf("%s: set margin mode failed (%v), continuing", symbol, err)
+		logf("%s %s: set margin mode failed (%v), continuing", symbol, side, err)
 	}
-	order, err := at.trader.OpenLong(symbol, quantity, leverage)
+
+	var order map[string]interface{}
+	if side == "short" {
+		order, err = at.trader.OpenShort(symbol, quantity, leverage)
+	} else {
+		order, err = at.trader.OpenLong(symbol, quantity, leverage)
+	}
 	if err != nil {
-		logf("%s: open failed: %v", symbol, err)
+		logf("%s %s: open failed: %v", symbol, side, err)
 		action.Error = err.Error()
 		return false
 	}
 	if orderID, ok := order["orderId"].(int64); ok {
 		action.OrderID = orderID
 	}
-	at.recordAndConfirmOrder(order, symbol, "open_long", quantity, price, leverage, 0)
-	at.positionFirstSeenTime[symbol+"_long"] = time.Now().UnixMilli()
+	at.recordAndConfirmOrder(order, symbol, actionName, quantity, price, leverage, 0)
+	if at.positionFirstSeenTime != nil {
+		at.positionFirstSeenTime[symbol+"_"+side] = time.Now().UnixMilli()
+	}
 
-	if err := at.trader.SetStopLoss(symbol, "LONG", quantity, stop); err != nil {
-		// Never hold a position this mode cannot protect.
-		logf("%s: stop placement failed (%v), closing instead of holding it unprotected", symbol, err)
-		if cerr := at.emergencyClosePosition(symbol, "long"); cerr != nil {
-			logf("%s: emergency close also failed: %v", symbol, cerr)
+	if err := at.trader.SetStopLoss(symbol, posSide, quantity, stop); err != nil {
+		// Never hold a position this mode cannot protect. Close using the exact
+		// opened quantity directly (not 0) because Binance FuturesTrader caches
+		// GetPositions() for 15s and CloseShort(sym, 0)/CloseLong(sym, 0) would
+		// see a stale empty position and fail to roll back.
+		logf("%s %s: stop placement failed (%v), closing instead of holding it unprotected", symbol, side, err)
+		var cerr error
+		if side == "short" {
+			_, cerr = at.trader.CloseShort(symbol, quantity)
+		} else {
+			_, cerr = at.trader.CloseLong(symbol, quantity)
+		}
+		if cerr != nil {
+			logf("%s %s: emergency rollback close also failed: %v", symbol, side, cerr)
 		}
 		action.Error = "stop placement failed: " + err.Error()
 		return false
 	}
 	*available -= notional * marginFactor
 	action.Success = true
-	logf("%s: opened long %.6f @ ~%.6f (%.2f USDT, %dx), stop %.6f (%.1f×ATR %.6f, %.1f%% below); %s",
-		symbol, quantity, price, notional, leverage, stop, cfg.ATRMultiple, atr, 100*(price-stop)/price, reason)
+	if side == "short" {
+		logf("%s: opened short %.6f @ ~%.6f (%.2f USDT, %dx), stop %.6f (%.1f×ATR %.6f, %.1f%% above); %s",
+			symbol, quantity, price, notional, leverage, stop, atrMult, atr, 100*(stop-price)/price, reason)
+	} else {
+		logf("%s: opened long %.6f @ ~%.6f (%.2f USDT, %dx), stop %.6f (%.1f×ATR %.6f, %.1f%% below); %s",
+			symbol, quantity, price, notional, leverage, stop, atrMult, atr, 100*(price-stop)/price, reason)
+	}
 	return true
 }
 
@@ -588,8 +888,145 @@ func dailyBreakout(closes []float64, breakoutDays, emaDays int) (bool, float64) 
 	return true, last/high - 1
 }
 
+// dailyShortPullback reports whether the last closed bar shows a failed bounce
+// in an established downtrend: close < EMA(emaDays), EMA20 < EMA(emaDays),
+// intraday high > EMA10, and a red close (close < open).
+func dailyShortPullback(bars []market.Kline, emaDays int) (bool, float64, string) {
+	n := len(bars)
+	minBars := emaDays
+	if dailyTrendShortEMAMid > minBars {
+		minBars = dailyTrendShortEMAMid
+	}
+	if n < minBars || n < 2 {
+		return false, 0, ""
+	}
+	closes := make([]float64, n)
+	for i, k := range bars {
+		closes[i] = k.Close
+	}
+	last := bars[n-1]
+	ema10 := emaLast(closes, dailyTrendShortEMAFast)
+	ema20 := emaLast(closes, dailyTrendShortEMAMid)
+	emaTrend := emaLast(closes, emaDays)
+	if last.Close <= 0 || emaTrend <= 0 {
+		return false, 0, ""
+	}
+	if last.Close < emaTrend && ema20 < emaTrend && last.High > ema10 && last.Close < last.Open {
+		strength := (emaTrend - last.Close) / emaTrend
+		detail := fmt.Sprintf("close %.6f < open %.6f & EMA%d %.6f (EMA20 %.6f < EMA%d, high %.6f > EMA10 %.6f)",
+			last.Close, last.Open, emaDays, emaTrend, ema20, emaDays, last.High, ema10)
+		return true, strength, detail
+	}
+	return false, 0, ""
+}
+
+// dailyShortBreakdown reports whether the last closed bar broke below every
+// close of the prior breakoutDays while trading below EMA(emaDays).
+func dailyShortBreakdown(closes []float64, breakoutDays, emaDays int) (bool, float64, float64) {
+	n := len(closes)
+	if n < breakoutDays+1 || n < emaDays {
+		return false, 0, 0
+	}
+	last := closes[n-1]
+	low := closes[n-1-breakoutDays]
+	for _, c := range closes[n-breakoutDays : n-1] {
+		low = math.Min(low, c)
+	}
+	if low <= 0 || last >= low || last >= emaLast(closes, emaDays) {
+		return false, 0, 0
+	}
+	return true, 1 - last/low, low
+}
+
+// dailyShortSignal evaluates the configured short entry mode ("pullback",
+// "breakdown", or "hybrid") on closed daily bars.
+func dailyShortSignal(bars []market.Kline, mode string, breakoutDays, emaDays int) (ok bool, strength float64, kind string, detail string) {
+	closes := make([]float64, len(bars))
+	for i, b := range bars {
+		closes[i] = b.Close
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "pullback":
+		if pbOK, pbStr, pbDetail := dailyShortPullback(bars, emaDays); pbOK {
+			return true, pbStr, "pullback", pbDetail
+		}
+		return false, 0, "", ""
+	case "hybrid":
+		pbOK, pbStr, pbDetail := dailyShortPullback(bars, emaDays)
+		bdOK, bdStr, priorLow := dailyShortBreakdown(closes, breakoutDays, emaDays)
+		switch {
+		case pbOK && bdOK:
+			last := closes[len(closes)-1]
+			str := math.Max(pbStr, bdStr)
+			return true, str, "pullback+breakdown", fmt.Sprintf("close %.6f < %d-day low %.6f (-%.2f%%) & pullback rejection",
+				last, breakoutDays, priorLow, 100*bdStr)
+		case pbOK:
+			return true, pbStr, "pullback", pbDetail
+		case bdOK:
+			last := closes[len(closes)-1]
+			return true, bdStr, "breakdown", fmt.Sprintf("close %.6f < %d-day low %.6f (-%.2f%%) and below EMA%d",
+				last, breakoutDays, priorLow, 100*bdStr, emaDays)
+		default:
+			return false, 0, "", ""
+		}
+	default: // "breakdown" (V5 locked default)
+		if bdOK, bdStr, priorLow := dailyShortBreakdown(closes, breakoutDays, emaDays); bdOK {
+			last := closes[len(closes)-1]
+			return true, bdStr, "breakdown", fmt.Sprintf("close %.6f < %d-day low %.6f (-%.2f%%) and below EMA%d",
+				last, breakoutDays, priorLow, 100*bdStr, emaDays)
+		}
+		return false, 0, "", ""
+	}
+}
+
+// trailingDailyFundingRate sums all funding settlements within the trailing
+// 24h window ending at the latest print (3 prints for 8h, 6 for 4h, 24 for 1h).
+// Returns ok=false if no prints exist or the latest print is older than 24h.
+func trailingDailyFundingRate(points []market.FundingPoint, now time.Time) (float64, bool) {
+	if len(points) == 0 {
+		return 0, false
+	}
+	latest := points[len(points)-1].Time
+	for _, p := range points {
+		if p.Time > latest {
+			latest = p.Time
+		}
+	}
+	const dayMs = int64(24 * 60 * 60 * 1000)
+	if !now.IsZero() && now.UnixMilli()-latest > dayMs {
+		return 0, false
+	}
+	// 23h59m cutoff avoids ±few-second exchange timestamp jitter double-counting
+	// the settlement exactly 24h prior while keeping all 8h/4h/1h prints.
+	cutoff := latest - dayMs + 60_000
+	sum := 0.0
+	count := 0
+	for _, p := range points {
+		if p.Time > cutoff && p.Time <= latest {
+			sum += p.Rate
+			count++
+		}
+	}
+	if count == 0 {
+		return 0, false
+	}
+	return sum, true
+}
+
+// isShortFundingBlocked reports whether a coin's trailing 24h daily funding is
+// more negative than the configured ceiling (e.g. -0.0002 = -0.02%/day).
+func isShortFundingBlocked(dailyFunding, maxNegDailyFunding float64) bool {
+	if maxNegDailyFunding >= 0 {
+		return false
+	}
+	return dailyFunding < maxNegDailyFunding
+}
+
 // emaLast is the final value of an EMA seeded with the first close.
 func emaLast(closes []float64, period int) float64 {
+	if len(closes) == 0 {
+		return 0
+	}
 	a := 2 / float64(period+1)
 	e := closes[0]
 	for _, c := range closes[1:] {
@@ -616,16 +1053,32 @@ func wilderATR(bars []market.Kline, n int) float64 {
 	return atr
 }
 
-// chandelierStop is the best of the entry price and every daily close since
-// entry, minus mult ATRs.
+// chandelierStop is the best (highest) of the entry price and every daily close
+// since entry, minus mult ATRs (for long positions).
 func chandelierStop(bars []market.Kline, entryMs int64, entryPrice, atr, mult float64) float64 {
-	best := entryPrice
+	return chandelierStopForSide("long", bars, entryMs, entryPrice, atr, mult)
+}
+
+// chandelierStopForSide computes the trailing chandelier stop for either side:
+//   - "long": highest daily close since entry minus mult*atr
+//   - "short": lowest daily close since entry plus mult*atr
+func chandelierStopForSide(side string, bars []market.Kline, entryMs int64, entryPrice, atr, mult float64) float64 {
+	if normalizeDailyTrendSide(side) == "short" {
+		bestLow := entryPrice
+		for _, b := range bars {
+			if b.CloseTime > entryMs && b.Close > 0 && (bestLow <= 0 || b.Close < bestLow) {
+				bestLow = b.Close
+			}
+		}
+		return bestLow + mult*atr
+	}
+	bestHigh := entryPrice
 	for _, b := range bars {
-		if b.CloseTime > entryMs && b.Close > best {
-			best = b.Close
+		if b.CloseTime > entryMs && b.Close > bestHigh {
+			bestHigh = b.Close
 		}
 	}
-	return best - mult*atr
+	return bestHigh - mult*atr
 }
 
 // dailyTrendFloorRiskCap returns the maximum equity fraction a min-notional
@@ -664,7 +1117,7 @@ func dailyTrendSizedNotionalWithCap(equity, riskFraction, maxFloorRisk, price, a
 	return floor, true
 }
 
-// dailyTrendNotional sizes a position so that a stop mult ATRs below price
+// dailyTrendNotional sizes a position so that a stop mult ATRs from price
 // costs riskFraction of equity.
 func dailyTrendNotional(equity, riskFraction, price, atr, mult float64) float64 {
 	if price <= 0 || atr <= 0 || mult <= 0 {
@@ -673,27 +1126,75 @@ func dailyTrendNotional(equity, riskFraction, price, atr, mult float64) float64 
 	return equity * riskFraction / (mult * atr / price)
 }
 
-// shouldRaiseDailyStop reports whether a resting stop should be replaced with
-// candidate. An unprotected position (!found) always places a stop; an existing
-// stop is only moved up when the raise clears dailyTrendStopRaiseMinStep, which
-// prevents hourly cancel/replace churn caused by exchange tick-size rounding.
+// shouldRaiseDailyStop reports whether a long resting stop should be replaced
+// with candidate.
 func shouldRaiseDailyStop(current, candidate float64, found bool) bool {
+	return shouldTightenDailyStop("long", current, candidate, found)
+}
+
+// shouldTightenDailyStop reports whether a resting stop should be replaced with
+// candidate for either long or short positions. An unprotected position (!found)
+// always places a valid positive stop; an existing stop only moves strictly in
+// the position's favor (higher for long, lower for short) by at least
+// dailyTrendStopRaiseMinStep (0.1%) to prevent exchange tick-rounding churn.
+func shouldTightenDailyStop(side string, current, candidate float64, found bool) bool {
 	if candidate <= 0 {
 		return false
 	}
 	if !found {
 		return true
 	}
+	if normalizeDailyTrendSide(side) == "short" {
+		return candidate < current*(1-dailyTrendStopRaiseMinStep)
+	}
 	return candidate > current*(1+dailyTrendStopRaiseMinStep)
 }
 
-// dailyBreakoutScore measures breakout strength in units of daily ATR
-// (strength / ATR%), favouring clean trend breakouts over noisy high-ATR spikes.
+// dailyBreakoutScore measures signal strength in units of daily ATR
+// (strength / ATR%), favouring clean trend moves over noisy high-ATR spikes.
 func dailyBreakoutScore(strength, closePrice, atr float64) float64 {
 	if closePrice > 0 && atr > 0 {
 		return strength / (atr / closePrice)
 	}
 	return strength
+}
+
+func normalizeDailyTrendSide(side string) string {
+	if strings.ToLower(strings.TrimSpace(side)) == "short" {
+		return "short"
+	}
+	return "long"
+}
+
+func dailyTrendATRMultipleForSide(cfg store.DailyTrendConfig, side string) float64 {
+	if normalizeDailyTrendSide(side) == "short" && cfg.ShortATRMultiple > 0 {
+		return cfg.ShortATRMultiple
+	}
+	return cfg.ATRMultiple
+}
+
+func shortEntryMode(cfg store.DailyTrendConfig) string {
+	switch strings.ToLower(strings.TrimSpace(cfg.ShortEntryMode)) {
+	case "pullback":
+		return "pullback"
+	case "hybrid":
+		return "hybrid"
+	default:
+		return "breakdown"
+	}
+}
+
+func shortEntrySlots(cfg store.DailyTrendConfig, totalOpen, openShorts int) int {
+	shortCap := cfg.ShortMaxPositions - openShorts
+	totalCap := cfg.MaxPositions - totalOpen
+	slots := shortCap
+	if totalCap < slots {
+		slots = totalCap
+	}
+	if slots < 0 {
+		return 0
+	}
+	return slots
 }
 
 func bearRegimeMode(cfg store.DailyTrendConfig) string {
@@ -702,9 +1203,51 @@ func bearRegimeMode(cfg store.DailyTrendConfig) string {
 		return "half"
 	case "pause":
 		return "pause"
+	case "short_majors":
+		return "short_majors"
 	default:
 		return "off"
 	}
+}
+
+// isBTCBullFlip reports whether BTC's latest closed daily bar is strictly above
+// its TrendEMADays EMA, used to immediately close open daily-trend shorts.
+func isBTCBullFlip(btcBars []market.Kline, fastEMADays int) (bool, float64, float64) {
+	if fastEMADays <= 0 || len(btcBars) < fastEMADays {
+		return false, 0, 0
+	}
+	closes := make([]float64, len(btcBars))
+	for i, b := range btcBars {
+		closes[i] = b.Close
+	}
+	last := closes[len(closes)-1]
+	emaFast := emaLast(closes, fastEMADays)
+	return last > emaFast, last, emaFast
+}
+
+// classifyDailyTrendRegime classifies BTC's closed daily bars into one of the
+// three V5 macro regimes:
+//   - Bull: BTC close > EMA50
+//   - Shallow Pullback: BTC close <= EMA50 && EMA50 >= EMA200
+//   - Structural Death Cross: BTC close < EMA50 && EMA50 < EMA200
+func classifyDailyTrendRegime(btcBars []market.Kline, fastEMADays int) (regime dailyTrendRegime, last, emaFast, ema200 float64, ok bool) {
+	if fastEMADays <= 0 || len(btcBars) < dailyTrendLongEMADays || len(btcBars) < fastEMADays {
+		return regimeUnknown, 0, 0, 0, false
+	}
+	closes := make([]float64, len(btcBars))
+	for i, b := range btcBars {
+		closes[i] = b.Close
+	}
+	last = closes[len(closes)-1]
+	emaFast = emaLast(closes, fastEMADays)
+	ema200 = emaLast(closes, dailyTrendLongEMADays)
+	if last > emaFast {
+		return regimeBull, last, emaFast, ema200, true
+	}
+	if last < emaFast && emaFast < ema200 {
+		return regimeDeathCross, last, emaFast, ema200, true
+	}
+	return regimeShallowPullback, last, emaFast, ema200, true
 }
 
 // effectiveDailyTrendLimits applies cfg.BearRegime when BTC's latest closed
@@ -712,7 +1255,27 @@ func bearRegimeMode(cfg store.DailyTrendConfig) string {
 func effectiveDailyTrendLimits(cfg store.DailyTrendConfig, btcBars []market.Kline) (maxPos int, risk float64, paused bool, note string) {
 	maxPos, risk = cfg.MaxPositions, cfg.RiskPerTrade
 	mode := bearRegimeMode(cfg)
-	if mode == "off" || len(btcBars) < cfg.TrendEMADays {
+	if mode == "off" {
+		return maxPos, risk, false, ""
+	}
+	if mode == "short_majors" {
+		regime, last, emaFast, ema200, ok := classifyDailyTrendRegime(btcBars, cfg.TrendEMADays)
+		if !ok {
+			return 0, 0, true, fmt.Sprintf("BTC daily bars insufficient for EMA%d (%d < %d): new entries paused",
+				dailyTrendLongEMADays, len(btcBars), dailyTrendLongEMADays)
+		}
+		switch regime {
+		case regimeBull:
+			return maxPos, risk, false, ""
+		case regimeShallowPullback:
+			return 0, 0, true, fmt.Sprintf("BTC shallow pullback (close %.1f <= EMA%d %.1f, EMA%d >= EMA%d %.1f): new entries paused",
+				last, cfg.TrendEMADays, emaFast, cfg.TrendEMADays, dailyTrendLongEMADays, ema200)
+		case regimeDeathCross:
+			return 0, 0, true, fmt.Sprintf("BTC death-cross bear regime (close %.1f < EMA%d %.1f < EMA%d %.1f): long entries disabled, short_majors active",
+				last, cfg.TrendEMADays, emaFast, dailyTrendLongEMADays, ema200)
+		}
+	}
+	if len(btcBars) < cfg.TrendEMADays {
 		return maxPos, risk, false, ""
 	}
 	closes := make([]float64, len(btcBars))
@@ -758,6 +1321,25 @@ func resolveDailyTrendUniverse(cfg store.DailyTrendConfig, logf func(string, ...
 		}
 	}
 	return syms, minNotionals
+}
+
+func resolveDailyTrendMinNotionals(cfg store.DailyTrendConfig, logf func(string, ...interface{})) map[string]float64 {
+	limit := cfg.TopVolumeLimit
+	if limit < 50 {
+		limit = 50
+	}
+	perps, err := market.FetchBinanceLiquidPerps(limit)
+	if err != nil || len(perps) == 0 {
+		logf("dynamic minNotionals unavailable (%v), using static defaults", err)
+		return nil
+	}
+	minNotionals := make(map[string]float64, len(perps))
+	for _, p := range perps {
+		if p.MinNotional > 0 {
+			minNotionals[p.Symbol] = p.MinNotional
+		}
+	}
+	return minNotionals
 }
 
 func symbolDailyTrendMinNotional(symbol string, dynamic map[string]float64) float64 {

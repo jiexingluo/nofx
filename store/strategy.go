@@ -1050,10 +1050,13 @@ type DailyTrendConfig struct {
 	// only the static Symbols list, falling back to Symbols on fetch error.
 	TopVolumeLimit int `json:"top_volume_limit,omitempty"`
 
-	// Macro bear-regime throttle when BTC daily close <= BTC EMA(TrendEMADays):
+	// Macro bear-regime behavior when BTC daily close <= BTC EMA(TrendEMADays):
 	// "off" (default — no throttle), "half" (halve max_positions with floor 1
-	// and halve risk_per_trade), or "pause" (no new entries; open positions are
-	// still managed by their chandelier stops).
+	// and halve risk_per_trade), "pause" (no new entries; open positions are
+	// still managed by their chandelier stops), or "short_majors" (V5 three-regime
+	// all-weather engine: Bull = long breakouts + bull-flip close of shorts;
+	// Shallow Pullback = pause new entries; Structural Death Cross BTC < EMA50 &
+	// EMA50 < EMA200 = short liquid majors with funding and extreme-fear guards).
 	BearRegime string `json:"bear_regime,omitempty"`
 
 	// Quantitative extreme-greed sentiment brake: when > 0 (e.g. 75), pause new
@@ -1061,6 +1064,25 @@ type DailyTrendConfig struct {
 	// to avoid chasing late-cycle retail euphoria. Open positions continue to be
 	// managed by their trailing stops and AI review.
 	MaxEntryFearGreed int `json:"max_entry_fear_greed,omitempty"`
+
+	// V5 Death-Cross short engine settings (used when BearRegime == "short_majors"):
+	// ShortEntryMode selects the short trigger: "pullback" (close < EMA50 &
+	// EMA20 < EMA50 & high > EMA10 & red close), "breakdown" (20d low breakdown
+	// below EMA50), or "hybrid" (either pullback or breakdown).
+	ShortEntryMode string `json:"short_entry_mode,omitempty"`
+	// ShortSymbols is the liquid major universe scanned for Death-Cross shorts.
+	ShortSymbols []string `json:"short_symbols,omitempty"`
+	// ShortMaxPositions caps concurrent short positions in Death-Cross regime.
+	ShortMaxPositions int `json:"short_max_positions,omitempty"`
+	// ShortATRMultiple is the initial stop and downward trailing chandelier
+	// distance for short positions, in daily ATRs.
+	ShortATRMultiple float64 `json:"short_atr_multiple,omitempty"`
+	// ShortMinFearGreed blocks opening new shorts during extreme capitulation
+	// panic (Fear & Greed < this floor, default 10). A negative value disables it.
+	ShortMinFearGreed int `json:"short_min_fear_greed,omitempty"`
+	// ShortMaxNegDailyFunding skips shorting coins whose trailing 24h funding sum
+	// is more negative than this threshold (default -0.0002 = -0.02%/day).
+	ShortMaxNegDailyFunding float64 `json:"short_max_neg_daily_funding,omitempty"`
 }
 
 // DefaultDailyTrendSymbols is the 23-coin universe the scheme was tested on.
@@ -1068,6 +1090,13 @@ var DefaultDailyTrendSymbols = []string{
 	"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT",
 	"LINKUSDT", "SUIUSDT", "HYPEUSDT", "ZECUSDT", "NEARUSDT", "ENAUSDT", "XMRUSDT", "WLDUSDT",
 	"LITUSDT", "UNIUSDT", "ZROUSDT", "XPLUSDT", "VVVUSDT", "PUMPUSDT", "1000PEPEUSDT",
+}
+
+// DefaultDailyTrendShortSymbols is the Top-10 liquid major universe scanned for
+// V5 Death-Cross short entries.
+var DefaultDailyTrendShortSymbols = []string{
+	"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
+	"DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT",
 }
 
 // WithDefaults returns a copy with every zero field set to the tested value.
@@ -1098,6 +1127,24 @@ func (c DailyTrendConfig) WithDefaults() DailyTrendConfig {
 	}
 	if c.EntryWindowHours <= 0 {
 		c.EntryWindowHours = 4
+	}
+	if strings.TrimSpace(c.ShortEntryMode) == "" {
+		c.ShortEntryMode = "breakdown"
+	}
+	if len(c.ShortSymbols) == 0 {
+		c.ShortSymbols = DefaultDailyTrendShortSymbols
+	}
+	if c.ShortMaxPositions <= 0 {
+		c.ShortMaxPositions = 3
+	}
+	if c.ShortATRMultiple <= 0 {
+		c.ShortATRMultiple = 2.5
+	}
+	if c.ShortMinFearGreed == 0 {
+		c.ShortMinFearGreed = 10
+	}
+	if c.ShortMaxNegDailyFunding == 0 {
+		c.ShortMaxNegDailyFunding = -0.0002
 	}
 	return c
 }
