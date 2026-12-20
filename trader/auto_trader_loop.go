@@ -505,6 +505,8 @@ func canonicalUniverseSymbolForBase(ctx *kernel.Context, base string) string {
 
 // buildTradingContext builds trading context
 func (at *AutoTrader) buildTradingContext() (*kernel.Context, error) {
+	_, dailyTrend := at.dailyTrendConfig()
+
 	// 1. Get account information
 	balance, err := at.trader.GetBalance()
 	if err != nil {
@@ -597,6 +599,9 @@ func (at *AutoTrader) buildTradingContext() (*kernel.Context, error) {
 		}
 		// Priority 3: Fallback to local tracking
 		if updateTime == 0 {
+			if at.positionFirstSeenTime == nil {
+				at.positionFirstSeenTime = make(map[string]int64)
+			}
 			if _, exists := at.positionFirstSeenTime[posKey]; !exists {
 				at.positionFirstSeenTime[posKey] = time.Now().UnixMilli()
 			}
@@ -625,10 +630,14 @@ func (at *AutoTrader) buildTradingContext() (*kernel.Context, error) {
 
 		// Refresh ATR14 (4h) for the 1-minute trailing-stop monitor to reuse
 		// without pulling klines itself - refreshed only once per AI cycle.
-		if atrData, err := market.GetWithExchange(symbol, at.exchange); err == nil && atrData.LongerTermContext != nil && atrData.LongerTermContext.ATR14 > 0 {
-			at.lastATRCacheMutex.Lock()
-			at.lastATRCache[symbol] = atrData.LongerTermContext.ATR14
-			at.lastATRCacheMutex.Unlock()
+		// Daily trend mode manages its own daily chandelier stops and skips
+		// the 1-minute trailing-stop monitor, so skip the 3m/4h kline fetch.
+		if !dailyTrend {
+			if atrData, err := market.GetWithExchange(symbol, at.exchange); err == nil && atrData.LongerTermContext != nil && atrData.LongerTermContext.ATR14 > 0 {
+				at.lastATRCacheMutex.Lock()
+				at.lastATRCache[symbol] = atrData.LongerTermContext.ATR14
+				at.lastATRCacheMutex.Unlock()
+			}
 		}
 	}
 
@@ -639,6 +648,45 @@ func (at *AutoTrader) buildTradingContext() (*kernel.Context, error) {
 		}
 	}
 	at.prunePeakPnLCache(currentPositionKeys)
+
+	// Calculate total P&L and margin utilization (needed for equity snapshot and both modes)
+	totalPnL := totalEquity - at.initialBalance
+	totalPnLPct := 0.0
+	if at.initialBalance > 0 {
+		totalPnLPct = (totalPnL / at.initialBalance) * 100
+	}
+
+	marginUsedPct := 0.0
+	if totalEquity > 0 {
+		marginUsedPct = (totalMarginUsed / totalEquity) * 100
+	}
+
+	// Daily trend mode only consumes Account and Positions (plus equity snapshot
+	// metrics). It never uses the legacy AI candidate coin pool, 1h/4h klines,
+	// nofxos quant/OI/NetFlow/Price rankings, recent trade prompt history, or
+	// AI-mode sentiment/valuation fetches — returning early avoids multi-minute
+	// timeouts on dead external quant APIs before runDailyTrendCycle starts.
+	if dailyTrend {
+		rc := at.config.StrategyConfig.RiskControl
+		return &kernel.Context{
+			CurrentTime:     time.Now().UTC().Format("2006-01-02 15:04:05 UTC"),
+			RuntimeMinutes:  int(time.Since(at.startTime).Minutes()),
+			CallCount:       at.callCount,
+			BTCETHLeverage:  rc.BTCETHMaxLeverage,
+			AltcoinLeverage: rc.AltcoinMaxLeverage,
+			Account: kernel.AccountInfo{
+				TotalEquity:      totalEquity,
+				AvailableBalance: availableBalance,
+				UnrealizedPnL:    totalUnrealizedProfit,
+				TotalPnL:         totalPnL,
+				TotalPnLPct:      totalPnLPct,
+				MarginUsed:       totalMarginUsed,
+				MarginUsedPct:    marginUsedPct,
+				PositionCount:    len(positionInfos),
+			},
+			Positions: positionInfos,
+		}, nil
+	}
 
 	// 3. Use strategy engine to get candidate coins (must have strategy engine)
 	var candidateCoins []kernel.CandidateCoin
@@ -655,19 +703,7 @@ func (at *AutoTrader) buildTradingContext() (*kernel.Context, error) {
 		}
 	}
 
-	// 4. Calculate total P&L
-	totalPnL := totalEquity - at.initialBalance
-	totalPnLPct := 0.0
-	if at.initialBalance > 0 {
-		totalPnLPct = (totalPnL / at.initialBalance) * 100
-	}
-
-	marginUsedPct := 0.0
-	if totalEquity > 0 {
-		marginUsedPct = (totalMarginUsed / totalEquity) * 100
-	}
-
-	// 5. Get leverage from strategy config
+	// 4. Get leverage from strategy config
 	strategyConfig := at.strategyEngine.GetConfig()
 	btcEthLeverage := strategyConfig.RiskControl.BTCETHMaxLeverage
 	altcoinLeverage := strategyConfig.RiskControl.AltcoinMaxLeverage

@@ -3,6 +3,7 @@ package trader
 import (
 	"errors"
 	"math"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -316,6 +317,8 @@ func TestDailyTrendFloorRiskCapBearRegimeSmallAccount(t *testing.T) {
 
 type fakeDailyTrendTrader struct {
 	types.Trader
+	balance           map[string]interface{}
+	positions         []map[string]interface{}
 	prices            map[string]float64
 	openOrders        map[string][]types.OpenOrder
 	setStopErr        error
@@ -338,6 +341,17 @@ type fakeStopCall struct {
 	positionSide string
 	quantity     float64
 	stopPrice    float64
+}
+
+func (f *fakeDailyTrendTrader) GetBalance() (map[string]interface{}, error) {
+	if f.balance != nil {
+		return f.balance, nil
+	}
+	return map[string]interface{}{}, nil
+}
+
+func (f *fakeDailyTrendTrader) GetPositions() ([]map[string]interface{}, error) {
+	return f.positions, nil
 }
 
 func (f *fakeDailyTrendTrader) GetMarketPrice(symbol string) (float64, error) {
@@ -818,5 +832,194 @@ func TestManageShortPositionTrailingCrossedAndBullFlip(t *testing.T) {
 	}
 	if len(mockFlip.closeShortCalls) != 1 || len(recFlip.Decisions) != 1 || recFlip.Decisions[0].Action != "close_short" {
 		t.Fatalf("bull_flip unexpected calls/decisions: closes=%+v decisions=%+v", mockFlip.closeShortCalls, recFlip.Decisions)
+	}
+}
+
+func TestBuildTradingContextDailyTrendSkipsLegacyFetches(t *testing.T) {
+	st, err := store.New(filepath.Join(t.TempDir(), "daily_trend_ctx.db"))
+	if err != nil {
+		t.Fatalf("create temp store: %v", err)
+	}
+	defer st.Close()
+
+	dbEntryTime := time.Date(2026, 12, 18, 0, 1, 5, 0, time.UTC).UnixMilli()
+	if err := st.Position().CreateOpenPosition(&store.TraderPosition{
+		TraderID:   "dt-trader",
+		Symbol:     "SOLUSDT",
+		Side:       "SHORT",
+		Quantity:   2.0,
+		EntryPrice: 60.0,
+		EntryTime:  dbEntryTime,
+	}); err != nil {
+		t.Fatalf("seed open position: %v", err)
+	}
+
+	cfg := store.GetDefaultStrategyConfig("en")
+	cfg.RiskControl.DailyTrend = &store.DailyTrendConfig{Enabled: true}
+	cfg.RiskControl.BTCETHMaxLeverage = 5
+	cfg.RiskControl.AltcoinMaxLeverage = 3
+	// Turn ON every legacy AI data source that used to delay daily-trend cycles
+	// by 7.5+ minutes (candidate coins, quant/OI/NetFlow/Price rankings,
+	// sentiment, valuation). None of these should execute in daily-trend mode.
+	cfg.CoinSource.SourceType = "static"
+	cfg.CoinSource.StaticCoins = []string{"BTCUSDT", "ETHUSDT"}
+	cfg.Indicators.EnableQuantData = true
+	cfg.Indicators.EnableOIRanking = true
+	cfg.Indicators.EnableNetFlowRanking = true
+	cfg.Indicators.EnablePriceRanking = true
+	cfg.SentimentConfig.EnableFearGreedIndex = true
+	cfg.DecisionWeights.ValuationWeight = 20
+
+	exchangeCreatedTime := time.Date(2026, 12, 19, 0, 1, 5, 0, time.UTC).UnixMilli()
+	mock := &fakeDailyTrendTrader{
+		balance: map[string]interface{}{
+			"totalWalletBalance":    150.0,
+			"totalUnrealizedProfit": 12.5,
+			"availableBalance":      120.0,
+			"totalEquity":           162.5,
+		},
+		positions: []map[string]interface{}{
+			{
+				"symbol":           "SOLUSDT",
+				"side":             "short",
+				"entryPrice":       60.0,
+				"markPrice":        55.0,
+				"positionAmt":      -2.0, // negative short quantity from exchange
+				"unRealizedProfit": 10.0,
+				"liquidationPrice": 85.0,
+				"leverage":         5.0,
+				"createdTime":      int64(1700000000000), // DB EntryTime must take priority
+			},
+			{
+				"symbol":           "ETHUSDT",
+				"side":             "long",
+				"entryPrice":       2000.0,
+				"markPrice":        2050.0,
+				"positionAmt":      0.05,
+				"unRealizedProfit": 2.5,
+				"liquidationPrice": 1600.0,
+				"leverage":         5.0,
+				"createdTime":      exchangeCreatedTime, // Priority 2: no DB row
+			},
+			{
+				"symbol":           "AVAXUSDT",
+				"side":             "short",
+				"entryPrice":       20.0,
+				"markPrice":        19.0,
+				"positionAmt":      -1.0,
+				"unRealizedProfit": 1.0,
+				"liquidationPrice": 28.0,
+				"leverage":         4.0,
+				// No DB row and no createdTime -> Priority 3: positionFirstSeenTime
+			},
+			{
+				"symbol":           "BTCUSDT",
+				"side":             "long",
+				"entryPrice":       90000.0,
+				"markPrice":        91000.0,
+				"positionAmt":      0.0, // closed ghost position -> must be skipped
+				"unRealizedProfit": 0.0,
+				"liquidationPrice": 0.0,
+				"leverage":         5.0,
+			},
+		},
+	}
+
+	at := &AutoTrader{
+		id:                    "dt-trader",
+		name:                  "daily-trend-test",
+		exchange:              "binance",
+		trader:                mock,
+		store:                 st,
+		strategyEngine:        kernel.NewStrategyEngine(&cfg),
+		config:                AutoTraderConfig{StrategyConfig: &cfg},
+		initialBalance:        100.0,
+		startTime:             time.Now().Add(-125 * time.Minute),
+		callCount:             7,
+		positionFirstSeenTime: map[string]int64{"DOGEUSDT_long": 12345},
+		peakPnLCache:          map[string]float64{"DOGEUSDT_long": 9.9, "SOLUSDT_short": 18.5},
+		lastATRCache:          map[string]float64{},
+	}
+
+	start := time.Now()
+	ctx, err := at.buildTradingContext()
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("buildTradingContext() failed: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("daily-trend buildTradingContext took %v; expected near-instant without external fetches", elapsed)
+	}
+
+	// Verify metadata and leverage.
+	if ctx.CurrentTime == "" || ctx.CallCount != 7 || ctx.RuntimeMinutes < 124 {
+		t.Fatalf("unexpected context metadata: time=%q callCount=%d runtime=%d", ctx.CurrentTime, ctx.CallCount, ctx.RuntimeMinutes)
+	}
+	if ctx.BTCETHLeverage != 5 || ctx.AltcoinLeverage != 3 {
+		t.Fatalf("unexpected leverages: btcEth=%d alt=%d", ctx.BTCETHLeverage, ctx.AltcoinLeverage)
+	}
+
+	// Verify Account metrics (including fields read by saveEquitySnapshot and runDailyTrendCycle).
+	// MarginUsed: SOL=(2*55)/5=22, ETH=(0.05*2050)/5=20.5, AVAX=(1*19)/4=4.75 -> total 47.25
+	wantMarginUsed := 47.25
+	wantMarginPct := (wantMarginUsed / 162.5) * 100
+	if ctx.Account.TotalEquity != 162.5 || ctx.Account.AvailableBalance != 120.0 ||
+		ctx.Account.UnrealizedPnL != 12.5 || ctx.Account.TotalPnL != 62.5 ||
+		math.Abs(ctx.Account.TotalPnLPct-62.5) > 1e-9 ||
+		ctx.Account.PositionCount != 3 ||
+		math.Abs(ctx.Account.MarginUsed-wantMarginUsed) > 1e-9 ||
+		math.Abs(ctx.Account.MarginUsedPct-wantMarginPct) > 1e-9 {
+		t.Fatalf("unexpected account info: %+v", ctx.Account)
+	}
+
+	// Verify Positions enrichment and ghost filtering.
+	if len(ctx.Positions) != 3 {
+		t.Fatalf("got %d positions, want 3 (ghost skipped): %+v", len(ctx.Positions), ctx.Positions)
+	}
+	sol := ctx.Positions[0]
+	if sol.Symbol != "SOLUSDT" || sol.Side != "short" || sol.Quantity != 2.0 ||
+		sol.UpdateTime != dbEntryTime || sol.PeakPnLPct != 18.5 || math.Abs(sol.MarginUsed-22.0) > 1e-9 {
+		t.Fatalf("unexpected SOLUSDT position: %+v", sol)
+	}
+	eth := ctx.Positions[1]
+	if eth.Symbol != "ETHUSDT" || eth.UpdateTime != exchangeCreatedTime {
+		t.Fatalf("unexpected ETHUSDT position (want exchange createdTime %d): %+v", exchangeCreatedTime, eth)
+	}
+	avax := ctx.Positions[2]
+	if avax.Symbol != "AVAXUSDT" || avax.Quantity != 1.0 || avax.UpdateTime == 0 ||
+		at.positionFirstSeenTime["AVAXUSDT_short"] != avax.UpdateTime {
+		t.Fatalf("unexpected AVAXUSDT fallback positionFirstSeenTime: pos=%+v map=%+v", avax, at.positionFirstSeenTime)
+	}
+
+	// Verify stale closed position keys were pruned from local caches.
+	if _, exists := at.positionFirstSeenTime["DOGEUSDT_long"]; exists {
+		t.Fatalf("stale DOGEUSDT_long was not pruned from positionFirstSeenTime")
+	}
+	if _, exists := at.peakPnLCache["DOGEUSDT_long"]; exists {
+		t.Fatalf("stale DOGEUSDT_long was not pruned from peakPnLCache")
+	}
+
+	// Verify ALL legacy AI/quant/kline/sentiment fetches were skipped.
+	if len(at.lastATRCache) != 0 {
+		t.Fatalf("expected lastATRCache to stay empty in daily-trend mode, got %+v", at.lastATRCache)
+	}
+	if len(ctx.CandidateCoins) != 0 || len(ctx.QuantDataMap) != 0 ||
+		ctx.OIRankingData != nil || ctx.NetFlowRankingData != nil || ctx.PriceRankingData != nil ||
+		ctx.SentimentData != nil || ctx.ValuationData != nil || ctx.DecisionWeights != nil ||
+		len(ctx.RecentOrders) != 0 || ctx.TradingStats != nil {
+		t.Fatalf("expected legacy AI context fields to be skipped, got candidates=%d quant=%d oi=%v netflow=%v price=%v sentiment=%v val=%v weights=%v orders=%d stats=%v",
+			len(ctx.CandidateCoins), len(ctx.QuantDataMap), ctx.OIRankingData != nil, ctx.NetFlowRankingData != nil,
+			ctx.PriceRankingData != nil, ctx.SentimentData != nil, ctx.ValuationData != nil, ctx.DecisionWeights != nil,
+			len(ctx.RecentOrders), ctx.TradingStats != nil)
+	}
+
+	// Verify saveEquitySnapshot succeeds cleanly with the daily-trend context.
+	at.saveEquitySnapshot(ctx)
+
+	// Verify daily-trend context still works when strategyEngine is nil.
+	at.strategyEngine = nil
+	ctxNoEngine, err := at.buildTradingContext()
+	if err != nil || ctxNoEngine.Account.TotalEquity != 162.5 || len(ctxNoEngine.Positions) != 3 {
+		t.Fatalf("buildTradingContext with nil strategyEngine failed: ctx=%+v err=%v", ctxNoEngine, err)
 	}
 }
