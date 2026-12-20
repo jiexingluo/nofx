@@ -1067,9 +1067,12 @@ type DailyTrendConfig struct {
 
 	// V5 Death-Cross short engine settings (used when BearRegime == "short_majors"):
 	// ShortEntryMode selects the short trigger: "pullback" (close < EMA50 &
-	// EMA20 < EMA50 & high > EMA10 & red close), "breakdown" (20d low breakdown
-	// below EMA50), or "hybrid" (either pullback or breakdown).
+	// EMA20 < EMA50 & high > EMA10 & red close), "breakdown" (short_breakout_days
+	// low breakdown below EMA50), or "hybrid" (either pullback or breakdown).
 	ShortEntryMode string `json:"short_entry_mode,omitempty"`
+	// ShortBreakoutDays is the lookback window (in closed daily bars) for
+	// Death-Cross short breakdown entries (default 15; longs keep BreakoutDays=20).
+	ShortBreakoutDays int `json:"short_breakout_days,omitempty"`
 	// ShortSymbols is the liquid major universe scanned for Death-Cross shorts.
 	ShortSymbols []string `json:"short_symbols,omitempty"`
 	// ShortMaxPositions caps concurrent short positions in Death-Cross regime.
@@ -1083,6 +1086,11 @@ type DailyTrendConfig struct {
 	// ShortMaxNegDailyFunding skips shorting coins whose trailing 24h funding sum
 	// is more negative than this threshold (default -0.0002 = -0.02%/day).
 	ShortMaxNegDailyFunding float64 `json:"short_max_neg_daily_funding,omitempty"`
+	// BreakevenR locks the trailing stop to breakeven (entry ± 0.2% fee buffer)
+	// once a closed daily bar reaches at least this many initial-risk units
+	// (1R = baseATRMultiple × entryATR) in the trade's favor. Default 1.0;
+	// set < 0 (e.g. -1) to disable.
+	BreakevenR float64 `json:"breakeven_r,omitempty"`
 }
 
 // DefaultDailyTrendSymbols is the 23-coin universe the scheme was tested on.
@@ -1131,6 +1139,9 @@ func (c DailyTrendConfig) WithDefaults() DailyTrendConfig {
 	if strings.TrimSpace(c.ShortEntryMode) == "" {
 		c.ShortEntryMode = "breakdown"
 	}
+	if c.ShortBreakoutDays <= 0 {
+		c.ShortBreakoutDays = 15
+	}
 	if len(c.ShortSymbols) == 0 {
 		c.ShortSymbols = DefaultDailyTrendShortSymbols
 	}
@@ -1145,6 +1156,9 @@ func (c DailyTrendConfig) WithDefaults() DailyTrendConfig {
 	}
 	if c.ShortMaxNegDailyFunding == 0 {
 		c.ShortMaxNegDailyFunding = -0.0002
+	}
+	if c.BreakevenR == 0 {
+		c.BreakevenR = 1.0
 	}
 	return c
 }

@@ -67,6 +67,9 @@ const (
 	// Skip chasing a daily signal if live price has already moved more than
 	// 1.0 daily ATR past the 00:00 UTC closing bar in the trade's direction.
 	dailyTrendMaxChaseATR = 1.0
+	// Fee buffer applied when locking a stop at breakeven after reaching +BreakevenR
+	// (0.2% covers round-trip taker fees + slippage: entry*1.002 for longs, entry*0.998 for shorts).
+	dailyTrendBreakevenFeeBuffer = 0.002
 )
 
 type dailyTrendRegime string
@@ -331,23 +334,26 @@ func (at *AutoTrader) manageDailyTrendPosition(pos kernel.PositionInfo, cfg stor
 		return at.closeDailyTrendPosition(pos, "max hold reached", logf, record)
 	}
 	atrMult := dailyTrendATRMultipleForSide(cfg, pos.Side)
-	return at.updateDailyTrendStop(pos, cfg.ATRDays, atrMult, "daily stop", bars, logf, record)
+	return at.updateDailyTrendStop(pos, cfg, atrMult, "daily stop", bars, logf, record)
 }
 
-func (at *AutoTrader) updateDailyTrendStop(pos kernel.PositionInfo, atrDays int, atrMult float64, label string,
+func (at *AutoTrader) updateDailyTrendStop(pos kernel.PositionInfo, cfg store.DailyTrendConfig, atrMult float64, label string,
 	bars func(string) ([]market.Kline, error), logf func(string, ...interface{}), record *store.DecisionRecord) bool {
 	side := normalizeDailyTrendSide(pos.Side)
 	b, err := bars(pos.Symbol)
-	if err != nil || len(b) <= atrDays {
+	if err != nil || len(b) <= cfg.ATRDays {
 		logf("%s %s: daily bars unavailable (%v), resting stop left as is", pos.Symbol, side, err)
 		return false
 	}
-	atr := wilderATR(b, atrDays)
+	atr := wilderATR(b, cfg.ATRDays)
 	if atr <= 0 {
 		logf("%s %s: zero ATR, resting stop left as is", pos.Symbol, side)
 		return false
 	}
-	candidate := chandelierStopForSide(side, b, pos.UpdateTime, pos.EntryPrice, atr, atrMult)
+	// Always compute 1R using the position's base stop multiple (not an AI-tightened
+	// 2.0x multiple) so breakeven triggers at true initial risk.
+	baseATRMult := dailyTrendATRMultipleForSide(cfg, side)
+	candidate, breakevenApplied := chandelierStopWithBreakeven(side, b, pos.UpdateTime, pos.EntryPrice, atr, atrMult, cfg.ATRDays, baseATRMult, cfg.BreakevenR)
 	current, found, err := at.restingStopPrice(pos.Symbol, side)
 	if err != nil {
 		logf("%s %s: could not read open orders (%v), stop left as is this cycle", pos.Symbol, side, err)
@@ -356,13 +362,17 @@ func (at *AutoTrader) updateDailyTrendStop(pos kernel.PositionInfo, atrDays int,
 	if !shouldTightenDailyStop(side, current, candidate, found) {
 		return false // stops only tighten in the position's favor, ignoring sub-tick rounding noise
 	}
+	effectiveLabel := label
+	if breakevenApplied {
+		effectiveLabel = label + " (breakeven lock)"
+	}
 	if stopWouldTriggerNow(side, candidate, pos.MarkPrice) {
 		if side == "short" {
-			logf("%s short: wanted %s %.6f is at/below mark %.6f, closing at market", pos.Symbol, label, candidate, pos.MarkPrice)
+			logf("%s short: wanted %s %.6f is at/below mark %.6f, closing at market", pos.Symbol, effectiveLabel, candidate, pos.MarkPrice)
 		} else {
-			logf("%s: wanted %s %.6f is at/above mark %.6f, closing at market", pos.Symbol, label, candidate, pos.MarkPrice)
+			logf("%s: wanted %s %.6f is at/above mark %.6f, closing at market", pos.Symbol, effectiveLabel, candidate, pos.MarkPrice)
 		}
-		return at.closeDailyTrendPosition(pos, label+" already crossed", logf, record)
+		return at.closeDailyTrendPosition(pos, effectiveLabel+" already crossed", logf, record)
 	}
 	if found {
 		if err := at.trader.CancelStopLossOrders(pos.Symbol); err != nil {
@@ -374,7 +384,15 @@ func (at *AutoTrader) updateDailyTrendStop(pos kernel.PositionInfo, atrDays int,
 		logf("%s %s: failed to place stop %.6f (%v), position unprotected until next cycle", pos.Symbol, side, candidate, err)
 		return false
 	}
-	if side == "short" {
+	if breakevenApplied {
+		if side == "short" {
+			logf("%s short: %s %.6f → %.6f (breakeven lock -%.1f%% after +%.1fR move)",
+				pos.Symbol, label, current, candidate, dailyTrendBreakevenFeeBuffer*100, cfg.BreakevenR)
+		} else {
+			logf("%s: %s %.6f → %.6f (breakeven lock +%.1f%% after +%.1fR move)",
+				pos.Symbol, label, current, candidate, dailyTrendBreakevenFeeBuffer*100, cfg.BreakevenR)
+		}
+	} else if side == "short" {
 		logf("%s short: %s %.6f → %.6f (best low close since entry + %.1f×ATR %.6f)", pos.Symbol, label, current, candidate, atrMult, atr)
 	} else {
 		logf("%s: %s %.6f → %.6f (best close since entry − %.1f×ATR %.6f)", pos.Symbol, label, current, candidate, atrMult, atr)
@@ -468,6 +486,10 @@ func (at *AutoTrader) findDailyShortSignals(cfg store.DailyTrendConfig, dayClose
 	lastExit := at.lastExitBySymbol()
 	closeMs := dayClose.UnixMilli()
 	entryMode := shortEntryMode(cfg)
+	shortBreakoutDays := cfg.ShortBreakoutDays
+	if shortBreakoutDays <= 0 {
+		shortBreakoutDays = 15
+	}
 	seen := make(map[string]bool, len(cfg.ShortSymbols))
 	for _, rawSym := range cfg.ShortSymbols {
 		sym := strings.ToUpper(strings.TrimSpace(rawSym))
@@ -486,7 +508,7 @@ func (at *AutoTrader) findDailyShortSignals(cfg store.DailyTrendConfig, dayClose
 		if len(b) == 0 || b[len(b)-1].CloseTime < closeMs-1 {
 			continue // the bar for this close is not in yet
 		}
-		ok, strength, kind, detail := dailyShortSignal(b, entryMode, cfg.BreakoutDays, cfg.TrendEMADays)
+		ok, strength, kind, detail := dailyShortSignal(b, entryMode, shortBreakoutDays, cfg.TrendEMADays)
 		if !ok {
 			continue
 		}
@@ -646,7 +668,7 @@ func (at *AutoTrader) applyWeightedReviewVerdicts(cands []dailyCandidate, positi
 			} else {
 				logf("%s %s: AI review tightening stop to %.1f×ATR (%d%%): %s", p.Symbol, side, tightMult, v.Confidence, v.Reasoning)
 			}
-			at.updateDailyTrendStop(p, cfg.ATRDays, tightMult, "AI-tightened stop", bars, logf, record)
+			at.updateDailyTrendStop(p, cfg, tightMult, "AI-tightened stop", bars, logf, record)
 		}
 	}
 	return kept, weights
@@ -1079,6 +1101,60 @@ func chandelierStopForSide(side string, bars []market.Kline, entryMs int64, entr
 		}
 	}
 	return bestHigh - mult*atr
+}
+
+// chandelierStopWithBreakeven computes the trailing chandelier stop for either
+// side and, when breakevenR > 0 and a closed daily bar since entry has reached
+// at least breakevenR * (baseATRMult * entryATR) in the trade's favor, locks
+// the stop at or beyond breakeven (entry ± dailyTrendBreakevenFeeBuffer).
+// Stateless: derives entryATR from closed bars with CloseTime <= entryMs; if
+// entryMs is missing or fewer than atrDays+1 pre-entry bars exist, safely falls
+// back to the standard chandelier stop.
+func chandelierStopWithBreakeven(side string, bars []market.Kline, entryMs int64, entryPrice, atr, mult float64,
+	atrDays int, baseATRMult, breakevenR float64) (candidate float64, breakevenApplied bool) {
+	candidate = chandelierStopForSide(side, bars, entryMs, entryPrice, atr, mult)
+	if breakevenR <= 0 || baseATRMult <= 0 || entryPrice <= 0 || entryMs <= 0 || atrDays <= 0 {
+		return candidate, false
+	}
+	var preEntry []market.Kline
+	for _, b := range bars {
+		if b.CloseTime <= entryMs {
+			preEntry = append(preEntry, b)
+		}
+	}
+	entryATR := wilderATR(preEntry, atrDays)
+	if entryATR <= 0 {
+		return candidate, false
+	}
+	oneR := baseATRMult * entryATR
+	if normalizeDailyTrendSide(side) == "short" {
+		bestLow := 0.0
+		for _, b := range bars {
+			if b.CloseTime > entryMs && b.Close > 0 && (bestLow == 0 || b.Close < bestLow) {
+				bestLow = b.Close
+			}
+		}
+		if bestLow > 0 && bestLow <= entryPrice-breakevenR*oneR {
+			beStop := entryPrice * (1 - dailyTrendBreakevenFeeBuffer)
+			if beStop > 0 && (candidate <= 0 || beStop < candidate) {
+				return beStop, true
+			}
+		}
+		return candidate, false
+	}
+	bestHigh := 0.0
+	for _, b := range bars {
+		if b.CloseTime > entryMs && b.Close > bestHigh {
+			bestHigh = b.Close
+		}
+	}
+	if bestHigh > 0 && bestHigh >= entryPrice+breakevenR*oneR {
+		beStop := entryPrice * (1 + dailyTrendBreakevenFeeBuffer)
+		if beStop > candidate {
+			return beStop, true
+		}
+	}
+	return candidate, false
 }
 
 // dailyTrendFloorRiskCap returns the maximum equity fraction a min-notional

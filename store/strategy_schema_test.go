@@ -209,7 +209,7 @@ func TestDailyTrendConfigRoundTripsBothLayouts(t *testing.T) {
 }
 
 func TestDailyTrendV5ConfigRoundTripsAndDefaults(t *testing.T) {
-	flat := []byte(`{"risk_control":{"max_positions":5,"disable_shorts":false,"daily_trend":{"enabled":true,"bear_regime":"short_majors","short_entry_mode":"hybrid","short_symbols":["ETHUSDT","SOLUSDT"],"short_max_positions":2,"short_atr_multiple":3.0,"short_min_fear_greed":12,"short_max_neg_daily_funding":-0.0003}}}`)
+	flat := []byte(`{"risk_control":{"max_positions":5,"disable_shorts":false,"daily_trend":{"enabled":true,"bear_regime":"short_majors","short_entry_mode":"hybrid","short_breakout_days":12,"short_symbols":["ETHUSDT","SOLUSDT"],"short_max_positions":2,"short_atr_multiple":3.0,"short_min_fear_greed":12,"short_max_neg_daily_funding":-0.0003,"breakeven_r":1.5}}}`)
 	var cfg StrategyConfig
 	if err := json.Unmarshal(flat, &cfg); err != nil {
 		t.Fatalf("unmarshal v5 flat: %v", err)
@@ -224,16 +224,23 @@ func TestDailyTrendV5ConfigRoundTripsAndDefaults(t *testing.T) {
 	}
 	got := back.RiskControl.DailyTrend
 	if got == nil || got.BearRegime != "short_majors" || got.ShortEntryMode != "hybrid" ||
+		got.ShortBreakoutDays != 12 ||
 		len(got.ShortSymbols) != 2 || got.ShortSymbols[0] != "ETHUSDT" ||
 		got.ShortMaxPositions != 2 || got.ShortATRMultiple != 3.0 ||
-		got.ShortMinFearGreed != 12 || got.ShortMaxNegDailyFunding != -0.0003 {
+		got.ShortMinFearGreed != 12 || got.ShortMaxNegDailyFunding != -0.0003 ||
+		got.BreakevenR != 1.5 {
 		t.Fatalf("v5 fields did not round-trip: %+v", got)
 	}
 
 	def := (DailyTrendConfig{Enabled: true, BearRegime: "short_majors"}).WithDefaults()
-	if def.ShortEntryMode != "breakdown" || len(def.ShortSymbols) != 10 ||
-		def.ShortMaxPositions != 3 || def.ShortATRMultiple != 2.5 ||
-		def.ShortMinFearGreed != 10 || def.ShortMaxNegDailyFunding != -0.0002 {
+	if def.BreakoutDays != 20 || def.ShortEntryMode != "breakdown" || def.ShortBreakoutDays != 15 ||
+		len(def.ShortSymbols) != 10 || def.ShortMaxPositions != 3 || def.ShortATRMultiple != 2.5 ||
+		def.ShortMinFearGreed != 10 || def.ShortMaxNegDailyFunding != -0.0002 || def.BreakevenR != 1.0 {
 		t.Fatalf("unexpected v5 defaults: %+v", def)
+	}
+
+	disabledBE := (DailyTrendConfig{Enabled: true, BreakevenR: -1}).WithDefaults()
+	if disabledBE.BreakevenR != -1 {
+		t.Fatalf("negative BreakevenR must stay disabled (-1), got %v", disabledBE.BreakevenR)
 	}
 }

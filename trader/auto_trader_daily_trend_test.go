@@ -2,6 +2,7 @@ package trader
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
 	"strings"
@@ -112,9 +113,10 @@ func TestDailyTrendConfigSwitchAndDefaults(t *testing.T) {
 	if !on {
 		t.Fatal("enabled=true: mode must be on")
 	}
-	if got.RiskPerTrade != 0.015 || got.BreakoutDays != 20 || got.TrendEMADays != 50 || got.ATRDays != 14 ||
-		got.ATRMultiple != 3 || got.MaxHoldDays != 60 || got.MaxPositions != 3 || got.EntryWindowHours != 4 ||
-		len(got.Symbols) != len(store.DefaultDailyTrendSymbols) {
+	if got.RiskPerTrade != 0.015 || got.BreakoutDays != 20 || got.ShortBreakoutDays != 15 ||
+		got.TrendEMADays != 50 || got.ATRDays != 14 || got.ATRMultiple != 3 ||
+		got.MaxHoldDays != 60 || got.MaxPositions != 3 || got.EntryWindowHours != 4 ||
+		got.BreakevenR != 1.0 || len(got.Symbols) != len(store.DefaultDailyTrendSymbols) {
 		t.Fatalf("defaults not applied / explicit value lost: %+v", got)
 	}
 }
@@ -747,7 +749,7 @@ func TestOpenShortAndRollbackOnStopFailure(t *testing.T) {
 func TestManageShortPositionTrailingCrossedAndBullFlip(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	entryTime := now.Add(-5 * 24 * time.Hour).UnixMilli()
-	dt := (store.DailyTrendConfig{Enabled: true, BearRegime: "short_majors", ATRDays: 3, ShortATRMultiple: 2.5, MaxHoldDays: 60}).WithDefaults()
+	dt := (store.DailyTrendConfig{Enabled: true, BearRegime: "short_majors", ATRDays: 3, ShortATRMultiple: 2.5, MaxHoldDays: 60, BreakevenR: -1}).WithDefaults()
 
 	// Bars with constant range ±2 -> Wilder ATR = 4. Lowest close after entry is 80 -> stop = 80 + 2.5*4 = 90.
 	bars := []market.Kline{
@@ -1021,5 +1023,207 @@ func TestBuildTradingContextDailyTrendSkipsLegacyFetches(t *testing.T) {
 	ctxNoEngine, err := at.buildTradingContext()
 	if err != nil || ctxNoEngine.Account.TotalEquity != 162.5 || len(ctxNoEngine.Positions) != 3 {
 		t.Fatalf("buildTradingContext with nil strategyEngine failed: ctx=%+v err=%v", ctxNoEngine, err)
+	}
+}
+
+func TestShortBreakoutDays15TriggersWhen20DoesNot(t *testing.T) {
+	dayClose := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	now := dayClose.Add(2 * time.Minute)
+
+	// 60 daily bars in a downtrend (EMA50 well above 70).
+	// Bar 41 (18 days prior to bar 59) closed at 68.0 -> blocks a 20-day breakdown at 70.0,
+	// while the prior 15 bars (bars 44..58) all closed >= 72.0 -> triggers a 15-day breakdown!
+	bars := make([]market.Kline, 60)
+	for i := 0; i < 44; i++ {
+		c := 110.0 - 0.5*float64(i)
+		if i == 41 {
+			c = 68.0 // deeper low 18 days ago (inside 20d window, outside 15d window)
+		}
+		bars[i] = market.Kline{Open: c, High: c + 2, Low: c - 2, Close: c, CloseTime: dayClose.Add(-time.Duration(59-i) * 24 * time.Hour).UnixMilli()}
+	}
+	for i := 44; i < 59; i++ {
+		c := 74.0 - 0.1*float64(i-44) // closes 74.0 down to 72.6 (all > 70.0)
+		bars[i] = market.Kline{Open: c, High: c + 2, Low: c - 2, Close: c, CloseTime: dayClose.Add(-time.Duration(59-i) * 24 * time.Hour).UnixMilli()}
+	}
+	bars[59] = market.Kline{Open: 73.0, High: 73.5, Low: 69.5, Close: 70.0, CloseTime: dayClose.UnixMilli()}
+
+	at := &AutoTrader{}
+	barFn := func(sym string) ([]market.Kline, error) { return bars, nil }
+	fundFn := func(sym string, limit int) ([]market.FundingPoint, error) {
+		return []market.FundingPoint{{Time: dayClose.UnixMilli(), Rate: 0.0001}}, nil
+	}
+
+	// Default ShortBreakoutDays=15 (BreakoutDays stays 20 for longs): must trigger and log "15-day low".
+	cfg15 := (store.DailyTrendConfig{
+		Enabled:      true,
+		BearRegime:   "short_majors",
+		ShortSymbols: []string{"BNBUSDT"},
+	}).WithDefaults()
+	if cfg15.BreakoutDays != 20 || cfg15.ShortBreakoutDays != 15 {
+		t.Fatalf("unexpected defaults: long=%d short=%d", cfg15.BreakoutDays, cfg15.ShortBreakoutDays)
+	}
+	cands15 := at.findDailyShortSignals(cfg15, dayClose, now, map[string]bool{}, barFn, fundFn, func(string, ...interface{}) {})
+	if len(cands15) != 1 || cands15[0].symbol != "BNBUSDT" || !strings.Contains(cands15[0].reason, "15-day low") {
+		t.Fatalf("expected 15-day breakdown signal with '15-day low' log, got %+v", cands15)
+	}
+
+	// Explicit ShortBreakoutDays=20: bar 41 (68.0) blocks 70.0 -> 0 signals.
+	cfg20 := cfg15
+	cfg20.ShortBreakoutDays = 20
+	cands20 := at.findDailyShortSignals(cfg20, dayClose, now, map[string]bool{}, barFn, fundFn, func(string, ...interface{}) {})
+	if len(cands20) != 0 {
+		t.Fatalf("expected 20-day breakdown to be blocked by 18-day-old low 68.0, got %+v", cands20)
+	}
+
+	// Explicit ShortBreakoutDays=10 override: must trigger and log "10-day low".
+	cfg10 := cfg15
+	cfg10.ShortBreakoutDays = 10
+	cands10 := at.findDailyShortSignals(cfg10, dayClose, now, map[string]bool{}, barFn, fundFn, func(string, ...interface{}) {})
+	if len(cands10) != 1 || !strings.Contains(cands10[0].reason, "10-day low") {
+		t.Fatalf("expected 10-day override to log '10-day low', got %+v", cands10)
+	}
+}
+
+func TestDailyTrendBreakevenRatchetLongAndShort(t *testing.T) {
+	now := time.Date(2026, 12, 20, 2, 0, 0, 0, time.UTC)
+	entryTime := now.Add(-4 * 24 * time.Hour).UnixMilli()
+
+	// Helper: 5 pre-entry bars at close=100, range ±2 -> Wilder ATR(3) = 4.0.
+	preEntryBars := func() []market.Kline {
+		return []market.Kline{
+			{High: 102, Low: 98, Close: 100, CloseTime: entryTime - 5000},
+			{High: 102, Low: 98, Close: 100, CloseTime: entryTime - 4000},
+			{High: 102, Low: 98, Close: 100, CloseTime: entryTime - 3000},
+			{High: 102, Low: 98, Close: 100, CloseTime: entryTime - 2000},
+			{High: 102, Low: 98, Close: 100, CloseTime: entryTime - 1000},
+		}
+	}
+
+	// 1. LONG: entry=100, entryATR=4, baseATRMult=3 -> 1R=12.
+	// Post-entry close hits 113 (+1.08R >= +1.0R) with huge range expanding current ATR,
+	// so plain chandelier sits well below entry, while +1.0R BE lock lifts stop to 100.2.
+	longBars := append(preEntryBars(),
+		market.Kline{High: 120, Low: 98, Close: 113, CloseTime: entryTime + 1000}, // TR=22
+		market.Kline{High: 118, Low: 100, Close: 108, CloseTime: entryTime + 2000}, // TR=18
+	)
+	longATR := wilderATR(longBars, 3)
+	plainLong := chandelierStopForSide("long", longBars, entryTime, 100, longATR, 3.0)
+	if plainLong >= 100 {
+		t.Fatalf("test setup broken: expected plain chandelier below entry under ATR expansion, got %.4f", plainLong)
+	}
+	candLong, appliedLong := chandelierStopWithBreakeven("long", longBars, entryTime, 100, longATR, 3.0, 3, 3.0, 1.0)
+	if !appliedLong || math.Abs(candLong-100.2) > 1e-9 {
+		t.Fatalf("LONG +1.0R BE lock: got (%.6f, %v), want (100.2, true)", candLong, appliedLong)
+	}
+	// End-to-end manageDailyTrendPosition lifts resting stop to 100.2 and logs BE lock.
+	mockLong := &fakeDailyTrendTrader{
+		openOrders: map[string][]types.OpenOrder{
+			"ICNTUSDT": {{Symbol: "ICNTUSDT", PositionSide: "LONG", Type: "STOP_MARKET", StopPrice: 88.0}},
+		},
+	}
+	atLong := &AutoTrader{trader: mockLong}
+	dt := (store.DailyTrendConfig{Enabled: true, ATRDays: 3, ATRMultiple: 3.0, ShortATRMultiple: 2.5, MaxHoldDays: 60, BreakevenR: 1.0}).WithDefaults()
+	var longLogs []string
+	closed := atLong.manageDailyTrendPosition(
+		kernel.PositionInfo{Symbol: "ICNTUSDT", Side: "long", EntryPrice: 100, MarkPrice: 108, Quantity: 1, UpdateTime: entryTime},
+		dt, now, func(string) ([]market.Kline, error) { return longBars, nil },
+		func(f string, args ...interface{}) { longLogs = append(longLogs, fmt.Sprintf(f, args...)) },
+		&store.DecisionRecord{},
+	)
+	if closed || len(mockLong.setStopCalls) != 1 || math.Abs(mockLong.setStopCalls[0].stopPrice-100.2) > 1e-9 {
+		t.Fatalf("LONG manageDailyTrendPosition BE stop: closed=%v stops=%+v", closed, mockLong.setStopCalls)
+	}
+	if len(longLogs) == 0 || !strings.Contains(longLogs[0], "breakeven lock +0.2% after +1.0R move") {
+		t.Fatalf("expected breakeven lock log, got %v", longLogs)
+	}
+
+	// 2. SHORT: entry=100, entryATR=4, baseATRMult=2.5 -> 1R=10.
+	// Post-entry close drops to 89 (+1.10R >= +1.0R) with expanded ATR so plain chandelier
+	// is above entry, while +1.0R BE lock lowers stop to 99.8.
+	shortBars := append(preEntryBars(),
+		market.Kline{High: 102, Low: 82, Close: 89, CloseTime: entryTime + 1000}, // TR=20
+		market.Kline{High: 98, Low: 84, Close: 92, CloseTime: entryTime + 2000}, // TR=14
+	)
+	shortATR := wilderATR(shortBars, 3)
+	plainShort := chandelierStopForSide("short", shortBars, entryTime, 100, shortATR, 2.5)
+	if plainShort <= 100 {
+		t.Fatalf("test setup broken: expected plain short chandelier above entry under ATR expansion, got %.4f", plainShort)
+	}
+	candShort, appliedShort := chandelierStopWithBreakeven("short", shortBars, entryTime, 100, shortATR, 2.5, 3, 2.5, 1.0)
+	if !appliedShort || math.Abs(candShort-99.8) > 1e-9 {
+		t.Fatalf("SHORT +1.0R BE lock: got (%.6f, %v), want (99.8, true)", candShort, appliedShort)
+	}
+	mockShort := &fakeDailyTrendTrader{
+		openOrders: map[string][]types.OpenOrder{
+			"SOLUSDT": {{Symbol: "SOLUSDT", PositionSide: "SHORT", Type: "STOP_MARKET", StopPrice: 110.0}},
+		},
+	}
+	atShort := &AutoTrader{trader: mockShort}
+	var shortLogs []string
+	closedShort := atShort.manageDailyTrendPosition(
+		kernel.PositionInfo{Symbol: "SOLUSDT", Side: "short", EntryPrice: 100, MarkPrice: 92, Quantity: 1, UpdateTime: entryTime},
+		dt, now, func(string) ([]market.Kline, error) { return shortBars, nil },
+		func(f string, args ...interface{}) { shortLogs = append(shortLogs, fmt.Sprintf(f, args...)) },
+		&store.DecisionRecord{},
+	)
+	if closedShort || len(mockShort.setStopCalls) != 1 || mockShort.setStopCalls[0].positionSide != "SHORT" ||
+		math.Abs(mockShort.setStopCalls[0].stopPrice-99.8) > 1e-9 {
+		t.Fatalf("SHORT manageDailyTrendPosition BE stop: closed=%v stops=%+v", closedShort, mockShort.setStopCalls)
+	}
+	if len(shortLogs) == 0 || !strings.Contains(shortLogs[0], "breakeven lock -0.2% after +1.0R move") {
+		t.Fatalf("expected short breakeven lock log, got %v", shortLogs)
+	}
+
+	// 3. Below +1.0R (e.g. +0.5R like live ICNTUSDT at +0.43R) must NOT move to BE.
+	subOneRBars := append(preEntryBars(),
+		market.Kline{High: 108, Low: 100, Close: 106, CloseTime: entryTime + 1000}, // +6 = +0.5R < +1.0R
+	)
+	subATR := wilderATR(subOneRBars, 3)
+	plainSub := chandelierStopForSide("long", subOneRBars, entryTime, 100, subATR, 3.0)
+	candSub, appliedSub := chandelierStopWithBreakeven("long", subOneRBars, entryTime, 100, subATR, 3.0, 3, 3.0, 1.0)
+	if appliedSub || math.Abs(candSub-plainSub) > 1e-9 || candSub >= 100 {
+		t.Fatalf("sub-1R trade must NOT trigger BE lock: got (%.6f, %v), want plain (%.6f, false)", candSub, appliedSub, plainSub)
+	}
+
+	// 4. AI-tightened mult (2.0x) must STILL measure 1R from baseATRMult (3.0x = 12), not 2.0x (8).
+	// Post-entry close=109 is +0.75R of true 3xATR risk (would falsely exceed 1.0R if 2xATR were used).
+	aiTightBars := append(preEntryBars(),
+		market.Kline{High: 118, Low: 98, Close: 109, CloseTime: entryTime + 1000},
+	)
+	aiATR := wilderATR(aiTightBars, 3)
+	plainAITight := chandelierStopForSide("long", aiTightBars, entryTime, 100, aiATR, 2.0)
+	candAITight, appliedAITight := chandelierStopWithBreakeven("long", aiTightBars, entryTime, 100, aiATR, 2.0, 3, 3.0, 1.0)
+	if appliedAITight || math.Abs(candAITight-plainAITight) > 1e-9 {
+		t.Fatalf("AI-tightened stop must use base 3xATR for 1R: got (%.6f, %v), want plain (%.6f, false)", candAITight, appliedAITight, plainAITight)
+	}
+
+	// 5. Strong winner where plain chandelier is already well above BE must keep higher chandelier stop.
+	winnerBars := append(preEntryBars(),
+		market.Kline{High: 142, Low: 138, Close: 140, CloseTime: entryTime + 1000},
+	)
+	candWin, appliedWin := chandelierStopWithBreakeven("long", winnerBars, entryTime, 100, 4.0, 3.0, 3, 3.0, 1.0)
+	if appliedWin || math.Abs(candWin-128.0) > 1e-9 {
+		t.Fatalf("winner stop above BE must never be lowered: got (%.6f, %v), want (128.0, false)", candWin, appliedWin)
+	}
+
+	// 6. BreakevenR < 0 disables BE cleanly.
+	candDisabled, appliedDisabled := chandelierStopWithBreakeven("long", longBars, entryTime, 100, longATR, 3.0, 3, 3.0, -1)
+	if appliedDisabled || math.Abs(candDisabled-plainLong) > 1e-9 {
+		t.Fatalf("BreakevenR=-1 must disable BE lock: got (%.6f, %v), want plain (%.6f, false)", candDisabled, appliedDisabled, plainLong)
+	}
+
+	// 7. Missing or insufficient pre-entry bars (e.g. entry older than 499-bar window) fall back safely.
+	tooFewPre := longBars[3:] // only 2 pre-entry bars (< atrDays+1=4)
+	candFew, appliedFew := chandelierStopWithBreakeven("long", tooFewPre, entryTime, 100, longATR, 3.0, 3, 3.0, 1.0)
+	if appliedFew || math.Abs(candFew-plainLong) > 1e-9 {
+		t.Fatalf("insufficient pre-entry bars must fall back safely: got (%.6f, %v), want plain (%.6f, false)", candFew, appliedFew, plainLong)
+	}
+	candOld, appliedOld := chandelierStopWithBreakeven("long", longBars, entryTime-999999, 100, longATR, 3.0, 3, 3.0, 1.0)
+	if appliedOld || math.Abs(candOld-plainLong) > 1e-9 {
+		t.Fatalf("entry older than bar window must fall back safely: got (%.6f, %v), want plain (%.6f, false)", candOld, appliedOld, plainLong)
+	}
+	candZero, appliedZero := chandelierStopWithBreakeven("long", longBars, 0, 100, longATR, 3.0, 3, 3.0, 1.0)
+	if appliedZero || math.Abs(candZero-plainLong) > 1e-9 {
+		t.Fatalf("zero entryMs must fall back safely: got (%.6f, %v), want plain (%.6f, false)", candZero, appliedZero, plainLong)
 	}
 }
