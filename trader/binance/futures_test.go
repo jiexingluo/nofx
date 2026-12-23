@@ -3,8 +3,10 @@ package binance
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -244,6 +246,25 @@ func NewBinanceFuturesTestSuite(t *testing.T) *BinanceFuturesTestSuite {
 		case path == "/fapi/v1/openOrders":
 			respBody = []map[string]interface{}{}
 
+		// Mock ListOpenAlgoOrders - /fapi/v1/openAlgoOrders
+		case path == "/fapi/v1/openAlgoOrders" && r.Method == "GET":
+			respBody = []map[string]interface{}{}
+
+		// Mock CancelAlgoOrder - /fapi/v1/algoOrder (DELETE)
+		case path == "/fapi/v1/algoOrder" && r.Method == "DELETE":
+			respBody = map[string]interface{}{
+				"algoId": 123456,
+				"code":   "200",
+				"msg":    "success",
+			}
+
+		// Mock CancelAllAlgoOpenOrders - /fapi/v1/algoOpenOrders (DELETE)
+		case path == "/fapi/v1/algoOpenOrders" && r.Method == "DELETE":
+			respBody = map[string]interface{}{
+				"code": 200,
+				"msg":  "success",
+			}
+
 		// Mock CancelAllOrders - /fapi/v1/allOpenOrders (DELETE)
 		case path == "/fapi/v1/allOpenOrders" && r.Method == "DELETE":
 			respBody = map[string]interface{}{
@@ -473,4 +494,286 @@ func TestSetTakeProfit_RoundsToSymbolPricePrecision(t *testing.T) {
 
 	err := trader.SetTakeProfit("BTCUSDT", "LONG", 0.01, 51000.987654321)
 	assert.NoError(t, err, "an over-precise price must be rounded to the symbol's tick size, not rejected")
+}
+
+func readRequestParam(r *http.Request, key string) string {
+	if v := r.URL.Query().Get(key); v != "" {
+		return v
+	}
+	if r.Body != nil {
+		b, _ := io.ReadAll(r.Body)
+		if vals, err := url.ParseQuery(string(b)); err == nil {
+			if v := vals.Get(key); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func newTestFuturesTraderWithHandler(t *testing.T, handler http.HandlerFunc) (*FuturesTrader, func()) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	client := futures.NewClient("test_api_key", "test_secret_key")
+	client.BaseURL = srv.URL
+	client.HTTPClient = srv.Client()
+	return &FuturesTrader{client: client, cacheDuration: 0}, srv.Close
+}
+
+func TestGetOpenOrders_AlgoErrorPropagationAndBenignResponses(t *testing.T) {
+	t.Run("transient algo list error fails closed instead of returning empty slice", func(t *testing.T) {
+		tr, cleanup := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/fapi/v1/openOrders":
+				_, _ = w.Write([]byte(`[]`))
+			case "/fapi/v1/openAlgoOrders":
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"code":-1001,"msg":"Internal error; unable to process your request."}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		defer cleanup()
+
+		orders, err := tr.GetOpenOrders("XRPUSDT")
+		assert.Error(t, err, "GetOpenOrders must propagate transient Algo list errors so callers fail closed")
+		assert.Nil(t, orders)
+		assert.Contains(t, err.Error(), "open algo orders")
+	})
+
+	t.Run("normal empty algo list succeeds cleanly", func(t *testing.T) {
+		tr, cleanup := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/fapi/v1/openOrders", "/fapi/v1/openAlgoOrders":
+				_, _ = w.Write([]byte(`[]`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		defer cleanup()
+
+		orders, err := tr.GetOpenOrders("XRPUSDT")
+		assert.NoError(t, err)
+		assert.Empty(t, orders)
+	})
+
+	t.Run("benign no-algo-orders response succeeds cleanly", func(t *testing.T) {
+		tr, cleanup := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/fapi/v1/openOrders":
+				_, _ = w.Write([]byte(`[]`))
+			case "/fapi/v1/openAlgoOrders":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":-2011,"msg":"No open algo orders found."}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		defer cleanup()
+
+		orders, err := tr.GetOpenOrders("XRPUSDT")
+		assert.NoError(t, err)
+		assert.Empty(t, orders)
+	})
+
+	t.Run("returns active Algo SHORT stop-loss order", func(t *testing.T) {
+		tr, cleanup := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/fapi/v1/openOrders":
+				_, _ = w.Write([]byte(`[]`))
+			case "/fapi/v1/openAlgoOrders":
+				_, _ = w.Write([]byte(`[{
+					"algoId": 987654,
+					"symbol": "XRPUSDT",
+					"side": "BUY",
+					"positionSide": "SHORT",
+					"orderType": "STOP_MARKET",
+					"triggerPrice": "0.8520",
+					"quantity": "27.6",
+					"algoStatus": "NEW"
+				}]`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		defer cleanup()
+
+		orders, err := tr.GetOpenOrders("XRPUSDT")
+		assert.NoError(t, err)
+		if assert.Len(t, orders, 1) {
+			assert.Equal(t, "987654", orders[0].OrderID)
+			assert.Equal(t, "STOP_MARKET", orders[0].Type)
+			assert.Equal(t, "SHORT", orders[0].PositionSide)
+			assert.Equal(t, "BUY", orders[0].Side)
+			assert.InDelta(t, 0.8520, orders[0].StopPrice, 1e-9)
+		}
+	})
+}
+
+func TestCancelStopLossOrders_FailsClosedOnListOrCancelErrors(t *testing.T) {
+	t.Run("algo list failure aborts before canceling any legacy stop", func(t *testing.T) {
+		cancelCalls := 0
+		tr, cleanup := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/fapi/v1/openOrders" && r.Method == "GET":
+				_, _ = w.Write([]byte(`[{"orderId":111,"symbol":"XRPUSDT","type":"STOP_MARKET","positionSide":"SHORT"}]`))
+			case r.URL.Path == "/fapi/v1/openAlgoOrders" && r.Method == "GET":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"code":-1001,"msg":"Service unavailable"}`))
+			case r.Method == "DELETE":
+				cancelCalls++
+				_, _ = w.Write([]byte(`{"code":200}`))
+			}
+		})
+		defer cleanup()
+
+		err := tr.CancelStopLossOrders("XRPUSDT")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "open algo orders")
+		assert.Equal(t, 0, cancelCalls, "must not cancel legacy orders when Algo list fails")
+	})
+
+	t.Run("legacy list failure aborts before canceling any algo stop", func(t *testing.T) {
+		cancelCalls := 0
+		tr, cleanup := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/fapi/v1/openOrders" && r.Method == "GET":
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"code":-1001,"msg":"Bad gateway"}`))
+			case r.URL.Path == "/fapi/v1/openAlgoOrders" && r.Method == "GET":
+				_, _ = w.Write([]byte(`[{"algoId":222,"symbol":"XRPUSDT","orderType":"STOP_MARKET","positionSide":"SHORT"}]`))
+			case r.Method == "DELETE":
+				cancelCalls++
+				_, _ = w.Write([]byte(`{"code":"200"}`))
+			}
+		})
+		defer cleanup()
+
+		err := tr.CancelStopLossOrders("XRPUSDT")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "list open orders")
+		assert.Equal(t, 0, cancelCalls, "must not cancel Algo stop when legacy list fails")
+	})
+
+	t.Run("cancels only Algo stop-loss and keeps take-profit intact", func(t *testing.T) {
+		var canceledAlgoIDs []string
+		tr, cleanup := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/fapi/v1/openOrders" && r.Method == "GET":
+				_, _ = w.Write([]byte(`[]`))
+			case r.URL.Path == "/fapi/v1/openAlgoOrders" && r.Method == "GET":
+				_, _ = w.Write([]byte(`[
+					{"algoId":301,"symbol":"XRPUSDT","orderType":"STOP_MARKET","positionSide":"SHORT","triggerPrice":"0.8520"},
+					{"algoId":302,"symbol":"XRPUSDT","orderType":"TAKE_PROFIT_MARKET","positionSide":"SHORT","triggerPrice":"0.6000"}
+				]`))
+			case r.URL.Path == "/fapi/v1/algoOrder" && r.Method == "DELETE":
+				canceledAlgoIDs = append(canceledAlgoIDs, readRequestParam(r, "algoId"))
+				_, _ = w.Write([]byte(`{"algoId":301,"code":"200","msg":"success"}`))
+			}
+		})
+		defer cleanup()
+
+		err := tr.CancelStopLossOrders("XRPUSDT")
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"301"}, canceledAlgoIDs)
+	})
+
+	t.Run("partial cancel failure returns error so caller never places duplicate stop", func(t *testing.T) {
+		tr, cleanup := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/fapi/v1/openOrders" && r.Method == "GET":
+				_, _ = w.Write([]byte(`[]`))
+			case r.URL.Path == "/fapi/v1/openAlgoOrders" && r.Method == "GET":
+				_, _ = w.Write([]byte(`[
+					{"algoId":401,"symbol":"XRPUSDT","orderType":"STOP_MARKET"},
+					{"algoId":402,"symbol":"XRPUSDT","orderType":"STOP_MARKET"}
+				]`))
+			case r.URL.Path == "/fapi/v1/algoOrder" && r.Method == "DELETE":
+				if readRequestParam(r, "algoId") == "402" {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"code":-1001,"msg":"cancel timeout"}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"algoId":401,"code":"200","msg":"success"}`))
+			}
+		})
+		defer cleanup()
+
+		err := tr.CancelStopLossOrders("XRPUSDT")
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "Algo ID 402")
+		}
+	})
+
+	t.Run("benign no-algo-orders error succeeds when no legacy stops exist", func(t *testing.T) {
+		tr, cleanup := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/fapi/v1/openOrders":
+				_, _ = w.Write([]byte(`[]`))
+			case "/fapi/v1/openAlgoOrders":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":-2011,"msg":"No algo orders"}`))
+			}
+		})
+		defer cleanup()
+
+		assert.NoError(t, tr.CancelStopLossOrders("XRPUSDT"))
+	})
+}
+
+func TestCancelTakeProfitAndStopOrders_AlgoErrorPropagation(t *testing.T) {
+	t.Run("CancelTakeProfitOrders fails closed on algo list error", func(t *testing.T) {
+		tr, cleanup := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/fapi/v1/openOrders":
+				_, _ = w.Write([]byte(`[]`))
+			case "/fapi/v1/openAlgoOrders":
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"code":-1001,"msg":"upstream error"}`))
+			}
+		})
+		defer cleanup()
+
+		err := tr.CancelTakeProfitOrders("XRPUSDT")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "open algo orders")
+	})
+
+	t.Run("CancelStopOrders propagates real algo cancel error and ignores benign no-algo error", func(t *testing.T) {
+		trErr, cleanupErr := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/fapi/v1/openOrders":
+				_, _ = w.Write([]byte(`[]`))
+			case "/fapi/v1/algoOpenOrders":
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"code":-1001,"msg":"rate limited"}`))
+			}
+		})
+		defer cleanupErr()
+		assert.Error(t, trErr.CancelStopOrders("XRPUSDT"))
+
+		trBenign, cleanupBenign := newTestFuturesTraderWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/fapi/v1/openOrders":
+				_, _ = w.Write([]byte(`[]`))
+			case "/fapi/v1/algoOpenOrders":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":-2011,"msg":"No open algo orders"}`))
+			}
+		})
+		defer cleanupBenign()
+		assert.NoError(t, trBenign.CancelStopOrders("XRPUSDT"))
+	})
 }

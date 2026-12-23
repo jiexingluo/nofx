@@ -322,6 +322,7 @@ type fakeDailyTrendTrader struct {
 	balance           map[string]interface{}
 	positions         []map[string]interface{}
 	prices            map[string]float64
+	stepPrec          map[string]int
 	openOrders        map[string][]types.OpenOrder
 	setStopErr        error
 	openLongCalls     []fakeOrderCall
@@ -397,6 +398,15 @@ func (f *fakeDailyTrendTrader) CancelStopLossOrders(symbol string) error {
 
 func (f *fakeDailyTrendTrader) GetOpenOrders(symbol string) ([]types.OpenOrder, error) {
 	return f.openOrders[symbol], nil
+}
+
+func (f *fakeDailyTrendTrader) FormatQuantity(symbol string, quantity float64) (string, error) {
+	if f.stepPrec != nil {
+		if prec, ok := f.stepPrec[symbol]; ok {
+			return fmt.Sprintf(fmt.Sprintf("%%.%df", prec), quantity), nil
+		}
+	}
+	return fmt.Sprintf("%.6f", quantity), nil
 }
 
 func TestDailyTrendKlineLimitWarmsUpEMA200(t *testing.T) {
@@ -834,6 +844,158 @@ func TestManageShortPositionTrailingCrossedAndBullFlip(t *testing.T) {
 	}
 	if len(mockFlip.closeShortCalls) != 1 || len(recFlip.Decisions) != 1 || recFlip.Decisions[0].Action != "close_short" {
 		t.Fatalf("bull_flip unexpected calls/decisions: closes=%+v decisions=%+v", mockFlip.closeShortCalls, recFlip.Decisions)
+	}
+}
+
+// Regression for $153.62 small-account short dry-run: coarse exchange stepSize
+// (BNBUSDT 0.01 = ~$4.42, AVAXUSDT 1 = ~$5.58) can round a 10.50 USDT floor
+// order down below Binance's 10 USDT CheckMinNotional floor (e.g. BNB 0.02 = $8.85,
+// AVAX 2 @ $4.50 = $9.00). openDailyTrendPosition must step up to the smallest
+// step-aligned quantity clearing minNotional when it stays within risk/margin caps,
+// and skip cleanly when stepping up would violate maxFloorRisk.
+func TestOpenDailyTrendShortStepSizeCeilingPreventsMinNotionalReject(t *testing.T) {
+	cfg := store.GetDefaultStrategyConfig("en")
+	cfg.RiskControl.AltcoinMaxLeverage = 5
+	cfg.RiskControl.AltcoinMaxPositionValueRatio = 1.5
+	dt := (store.DailyTrendConfig{
+		Enabled:          true,
+		BearRegime:       "short_majors",
+		RiskPerTrade:     0.01, // caution 0.5x on 2% base risk
+		ShortATRMultiple: 2.5,
+	}).WithDefaults()
+
+	// 1. BNBUSDT @ $442.47, stepSize=0.01 (prec=2), 2.5*ATR = 15% -> rawNotional = $10.24 -> floor $10.50 ->
+	//    unaligned qty 0.02373 rounds to 0.02 ($8.85 < $10). Must step up to 0.03 ($13.27, risk 1.30% <= 2%).
+	mockBNB := &fakeDailyTrendTrader{
+		prices:   map[string]float64{"BNBUSDT": 442.47},
+		stepPrec: map[string]int{"BNBUSDT": 2},
+	}
+	atBNB := &AutoTrader{
+		trader:                mockBNB,
+		config:                AutoTraderConfig{StrategyConfig: &cfg},
+		positionFirstSeenTime: map[string]int64{},
+	}
+	availBNB := 149.64
+	recBNB := &store.DecisionRecord{}
+	atrBNB := 442.47 * 0.15 / 2.5
+	if !atBNB.openDailyTrendPosition("BNBUSDT", "short", 443.0, atrBNB, "short breakdown [AI weight 0.50x]", dt, 0.02, nil, 153.62, &availBNB, func(string, ...interface{}) {}, recBNB) {
+		t.Fatalf("BNBUSDT caution short should step up to 0.03 and open cleanly, decisions=%+v", recBNB.Decisions)
+	}
+	if len(mockBNB.openShortCalls) != 1 || math.Abs(mockBNB.openShortCalls[0].quantity-0.03) > 1e-9 {
+		t.Fatalf("BNBUSDT OpenShort qty = %+v, want 0.03", mockBNB.openShortCalls)
+	}
+	if len(mockBNB.setStopCalls) != 1 || mockBNB.setStopCalls[0].positionSide != "SHORT" || mockBNB.setStopCalls[0].stopPrice <= 442.47 {
+		t.Fatalf("BNBUSDT SetStopLoss = %+v, want SHORT stop above 442.47", mockBNB.setStopCalls)
+	}
+
+	// 2. AVAXUSDT @ $4.50, stepSize=1 (prec=0), 2.5*ATR = 15.3% -> floor $10.50 -> qty 2.333 rounds to 2 ($9.00 < $10).
+	//    Must step up to 3 ($13.50, risk 1.34% <= 2%).
+	mockAVAX := &fakeDailyTrendTrader{
+		prices:   map[string]float64{"AVAXUSDT": 4.50},
+		stepPrec: map[string]int{"AVAXUSDT": 0},
+	}
+	atAVAX := &AutoTrader{
+		trader:                mockAVAX,
+		config:                AutoTraderConfig{StrategyConfig: &cfg},
+		positionFirstSeenTime: map[string]int64{},
+	}
+	availAVAX := 149.64
+	recAVAX := &store.DecisionRecord{}
+	atrAVAX := 4.50 * 0.153 / 2.5
+	if !atAVAX.openDailyTrendPosition("AVAXUSDT", "short", 4.52, atrAVAX, "short breakdown [AI weight 0.50x]", dt, 0.02, nil, 153.62, &availAVAX, func(string, ...interface{}) {}, recAVAX) {
+		t.Fatalf("AVAXUSDT caution short should step up to 3 and open cleanly, decisions=%+v", recAVAX.Decisions)
+	}
+	if len(mockAVAX.openShortCalls) != 1 || math.Abs(mockAVAX.openShortCalls[0].quantity-3.0) > 1e-9 {
+		t.Fatalf("AVAXUSDT OpenShort qty = %+v, want 3", mockAVAX.openShortCalls)
+	}
+
+	// 3. AVAXUSDT @ $8.00, stepSize=1, wide 2.5*ATR = 25% -> 10.50/8.00 = 1.31 rounds to 1 ($8.00 < $10),
+	//    next step 2 ($16.00) risks 2.60% > 2.0% caution cap -> must skip cleanly without opening.
+	mockSkip := &fakeDailyTrendTrader{
+		prices:   map[string]float64{"AVAXUSDT": 8.00},
+		stepPrec: map[string]int{"AVAXUSDT": 0},
+	}
+	atSkip := &AutoTrader{
+		trader:                mockSkip,
+		config:                AutoTraderConfig{StrategyConfig: &cfg},
+		positionFirstSeenTime: map[string]int64{},
+	}
+	availSkip := 149.64
+	recSkip := &store.DecisionRecord{}
+	atrWide := 8.00 * 0.25 / 2.5
+	if atSkip.openDailyTrendPosition("AVAXUSDT", "short", 8.05, atrWide, "short breakdown [AI weight 0.50x]", dt, 0.02, nil, 153.62, &availSkip, func(string, ...interface{}) {}, recSkip) {
+		t.Fatal("must skip when step-size ceiling notional exceeds maxFloorRisk")
+	}
+	if len(mockSkip.openShortCalls) != 0 {
+		t.Fatalf("expected 0 OpenShort calls when stepped risk exceeds cap, got %+v", mockSkip.openShortCalls)
+	}
+}
+
+func TestWeightedAIReviewShortFlowsIntoOpenShort(t *testing.T) {
+	cfg := store.GetDefaultStrategyConfig("en")
+	cfg.RiskControl.AltcoinMaxLeverage = 5
+	cfg.RiskControl.BTCETHMaxLeverage = 10
+	cfg.RiskControl.AltcoinMaxPositionValueRatio = 1.5
+	cfg.RiskControl.BTCETHMaxPositionValueRatio = 3.0
+	dt := (store.DailyTrendConfig{
+		Enabled:          true,
+		BearRegime:       "short_majors",
+		AIReview:         "weighted",
+		RiskPerTrade:     0.02,
+		ShortATRMultiple: 2.5,
+		MaxPositions:     5,
+	}).WithDefaults()
+
+	cands := []dailyCandidate{
+		{symbol: "XRPUSDT", side: "short", closePrice: 0.74, atr: 0.0445, strength: 0.02, reason: "short breakdown"},
+		{symbol: "AVAXUSDT", side: "short", closePrice: 5.58, atr: 0.3418, strength: 0.015, reason: "short breakdown"},
+		{symbol: "SOLUSDT", side: "short", closePrice: 57.18, atr: 3.84, strength: 0.012, reason: "short breakdown"},
+	}
+	verdicts := map[string]reviewVerdict{
+		"XRPUSDT":  {Action: "approve", Confidence: 80, Reasoning: "clean breakdown"},
+		"AVAXUSDT": {Action: "caution", Confidence: 70, Reasoning: "negative funding"},
+		"SOLUSDT":  {Action: "reject", Confidence: 85, Reasoning: "major bullish catalyst"},
+	}
+
+	mock := &fakeDailyTrendTrader{
+		prices:   map[string]float64{"XRPUSDT": 0.7405, "AVAXUSDT": 5.583, "SOLUSDT": 57.18},
+		stepPrec: map[string]int{"XRPUSDT": 1, "AVAXUSDT": 0, "SOLUSDT": 2},
+	}
+	at := &AutoTrader{
+		trader:                mock,
+		config:                AutoTraderConfig{StrategyConfig: &cfg},
+		positionFirstSeenTime: map[string]int64{},
+	}
+	rec := &store.DecisionRecord{}
+	logf := func(string, ...interface{}) {}
+
+	kept, weights := at.applyWeightedReviewVerdicts(cands, nil, verdicts, nil, dt, logf, rec)
+	if len(kept) != 2 || kept[0].symbol != "XRPUSDT" || kept[0].side != "short" || kept[1].symbol != "AVAXUSDT" || kept[1].side != "short" {
+		t.Fatalf("unexpected kept short candidates: %+v", kept)
+	}
+	if weights["XRPUSDT"] != 1.0 || weights["AVAXUSDT"] != 0.5 {
+		t.Fatalf("unexpected AI weights: %+v", weights)
+	}
+
+	ctx := &kernel.Context{Account: kernel.AccountInfo{TotalEquity: 153.62, AvailableBalance: 149.64}}
+	at.openDailyBreakouts(ctx, dt, dt.RiskPerTrade, 3, nil, weights, kept, logf, rec)
+
+	if len(mock.openLongCalls) != 0 {
+		t.Fatalf("expected 0 OpenLong calls for short candidates, got %+v", mock.openLongCalls)
+	}
+	if len(mock.openShortCalls) != 2 || len(mock.setStopCalls) != 2 {
+		t.Fatalf("expected 2 OpenShort and 2 SetStopLoss calls, got open=%+v stop=%+v", mock.openShortCalls, mock.setStopCalls)
+	}
+	// XRP approve (1.0x): ~20.4 USDT -> ~27.6 XRP, SHORT stop above 0.7405.
+	if mock.openShortCalls[0].symbol != "XRPUSDT" || mock.openShortCalls[0].leverage != 5 || mock.setStopCalls[0].positionSide != "SHORT" || mock.setStopCalls[0].stopPrice <= 0.7405 {
+		t.Fatalf("XRPUSDT short mismatch: open=%+v stop=%+v", mock.openShortCalls[0], mock.setStopCalls[0])
+	}
+	// AVAX caution (0.5x): ~10.50 USDT floor -> ~1.88 AVAX (formats to 2 = $11.17), SHORT stop above 5.583.
+	if mock.openShortCalls[1].symbol != "AVAXUSDT" || mock.openShortCalls[1].leverage != 5 || mock.setStopCalls[1].positionSide != "SHORT" || mock.setStopCalls[1].stopPrice <= 5.583 {
+		t.Fatalf("AVAXUSDT short mismatch: open=%+v stop=%+v", mock.openShortCalls[1], mock.setStopCalls[1])
+	}
+	if mock.openShortCalls[1].quantity*5.583 > 12.0 {
+		t.Fatalf("AVAXUSDT caution notional %.2f should reflect 0.5x floor (~10.50), not full 1.0x (~20)", mock.openShortCalls[1].quantity*5.583)
 	}
 }
 

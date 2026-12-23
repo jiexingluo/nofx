@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -772,7 +773,8 @@ func (at *AutoTrader) openDailyTrendPosition(symbol, side string, dailyClose, at
 	}
 	leverage := at.dailyTrendLeverage(symbol)
 	marginFactor := marginOverheadFactor/float64(leverage) + takerFeeRate
-	if affordable := *available / marginFactor * positionSizeSafetyFactor; notional > affordable {
+	affordable := *available / marginFactor * positionSizeSafetyFactor
+	if notional > affordable {
 		notional = affordable
 		if notional < minNotional {
 			logf("%s %s: only %.2f USDT margin available, under the %.0f USDT order minimum, skipped", symbol, side, notional, minNotional)
@@ -781,8 +783,30 @@ func (at *AutoTrader) openDailyTrendPosition(symbol, side string, dailyClose, at
 	}
 	quantity := notional / price
 	if quantity*price < minNotional {
-		// Quantity rounding to the exchange step can land under the floor.
+		// Fallback for floating-point edge before exchange step-size check.
 		quantity = notional * dailyTrendMinNotionalHeadroom / price
+	}
+	// Guard against coarse exchange LOT_SIZE stepSize round-downs (e.g. BNBUSDT
+	// step 0.01 = ~$4.42, AVAXUSDT step 1 = ~$5.58) where a 10.50 USDT floor
+	// order rounds to nearest below the 10 USDT CheckMinNotional minimum.
+	if fmtStr, ferr := at.trader.FormatQuantity(symbol, quantity); ferr == nil {
+		if fmtQty, perr := strconv.ParseFloat(fmtStr, 64); perr == nil && fmtQty*price < minNotional*1.01 {
+			step := decimalStepFromFormatted(fmtStr)
+			steppedQty := math.Ceil((minNotional*1.01)/price/step) * step
+			steppedNotional := steppedQty * price
+			riskAtStepped := steppedNotional * (atrMult * atr / price) / equity
+			_, valueCapped := at.enforcePositionValueRatio(steppedNotional, equity, symbol)
+			if riskAtStepped <= maxFloorRisk && !valueCapped && steppedNotional <= affordable {
+				logf("%s %s: step-size rounding (%s = %.2f USDT) near/below %.2f USDT min, stepping up to %.6g (%.2f USDT, risk %.2f%%)",
+					symbol, side, fmtStr, fmtQty*price, minNotional, steppedQty, steppedNotional, 100*riskAtStepped)
+				quantity = steppedQty
+				notional = steppedNotional
+			} else if fmtQty*price < minNotional {
+				logf("%s %s: signal skipped, step-size rounding (%s = %.2f USDT) falls under %.2f USDT minimum and next step (%.2f USDT) exceeds cap (risk %.2f%% vs %.1f%%)",
+					symbol, side, fmtStr, fmtQty*price, minNotional, steppedNotional, 100*riskAtStepped, 100*maxFloorRisk)
+				return false
+			}
+		}
 	}
 
 	actionName := "open_long"
@@ -1200,6 +1224,17 @@ func dailyTrendNotional(equity, riskFraction, price, atr, mult float64) float64 
 		return 0
 	}
 	return equity * riskFraction / (mult * atr / price)
+}
+
+// decimalStepFromFormatted infers the exchange quantity step (10^-precision)
+// from a FormatQuantity string (e.g. "0.02" -> 0.01, "2" -> 1, "0.014" -> 0.001).
+func decimalStepFromFormatted(formatted string) float64 {
+	s := strings.TrimSpace(formatted)
+	dot := strings.IndexByte(s, '.')
+	if dot < 0 {
+		return 1.0
+	}
+	return math.Pow10(-(len(s) - dot - 1))
 }
 
 // shouldRaiseDailyStop reports whether a long resting stop should be replaced
