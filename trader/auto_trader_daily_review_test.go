@@ -1,6 +1,7 @@
 package trader
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -93,10 +94,11 @@ func TestBuildReviewDossier(t *testing.T) {
 	for _, want := range []string{
 		"## Market", "BTC daily close", "Latest crypto headlines (72h):", "Total crypto market cap $2600B (24h -1.2%)", "Fear & Greed: 28 (Fear)",
 		"2h ago, cointelegraph.com: Bitcoin steadies after selloff",
-		"## Candidate XMRUSDT — daily close 400", "Funding: last 0.1000%, 3-print mean 0.0900% = 90th percentile",
+		"## Candidate XMRUSDT — daily close 400", "Allowed actions: boost | approve | caution | reject",
+		"Funding: last 0.1000%, 3-print mean 0.0900% = 90th percentile",
 		"Open interest: $110.0M, 1d +10.0%", "Long/short account ratio: 1.80",
 		"Headlines mentioning XMR (72h):\n- 5h ago, decrypt.co: Monero exchange delisting rumours denied",
-		"## Open position ZECUSDT — entry 100, mark 110 (+10.00%), held 2.0 days",
+		"## Open position ZECUSDT — entry 100, mark 110 (+10.00%), held 2.0 days", "Allowed actions: hold | tighten | exit",
 		"Funding: unavailable", "Open interest: unavailable", "Headlines mentioning ZEC (72h):\n- none found",
 	} {
 		if !strings.Contains(got, want) {
@@ -111,7 +113,7 @@ func TestApplyReviewVerdictsDropsRejectedCandidates(t *testing.T) {
 	verdicts := map[string]reviewVerdict{"BUSDT": {Action: "reject", Reasoning: "hack"}, "AUSDT": {Action: "approve"}}
 	var logs []string
 	logf := func(f string, a ...interface{}) { logs = append(logs, f) }
-	kept := at.applyReviewVerdicts(cands, nil, verdicts, logf, &store.DecisionRecord{})
+	kept := at.applyReviewVerdicts(cands, nil, verdicts, nil, store.DailyTrendConfig{}, logf, &store.DecisionRecord{})
 	if len(kept) != 2 || kept[0].symbol != "AUSDT" || kept[1].symbol != "CUSDT" {
 		t.Fatalf("kept = %+v, want A and C (no verdict means kept)", kept)
 	}
@@ -141,20 +143,20 @@ func TestParseReviewVerdictsWeightedActions(t *testing.T) {
 }
 
 func TestWeightedOutcomesRespectConfidenceFloors(t *testing.T) {
-	if w, drop, down := weightedCandidateOutcome(reviewVerdict{Action: "reject", Confidence: 85}); !drop || w != 0 || down {
-		t.Fatalf("reject 85%% should veto: got (w=%v drop=%v down=%v)", w, drop, down)
+	if w, drop, down, note := weightedCandidateOutcome(reviewVerdict{Action: "reject", Confidence: 85}); !drop || w != 0 || down || note != "" {
+		t.Fatalf("reject 85%% should veto: got (w=%v drop=%v down=%v note=%q)", w, drop, down, note)
 	}
-	if w, drop, down := weightedCandidateOutcome(reviewVerdict{Action: "reject", Confidence: 70}); drop || w != 0.5 || !down {
-		t.Fatalf("reject 70%% should downgrade to 0.5x caution: got (w=%v drop=%v down=%v)", w, drop, down)
+	if w, drop, down, note := weightedCandidateOutcome(reviewVerdict{Action: "reject", Confidence: 70}); drop || w != 0.5 || !down || note != "" {
+		t.Fatalf("reject 70%% should downgrade to 0.5x caution: got (w=%v drop=%v down=%v note=%q)", w, drop, down, note)
 	}
-	if w, drop, down := weightedCandidateOutcome(reviewVerdict{Action: "boost", Confidence: 75}); drop || w != 1.25 || down {
-		t.Fatalf("boost should weight 1.25x: got (w=%v drop=%v down=%v)", w, drop, down)
+	if w, drop, down, note := weightedCandidateOutcome(reviewVerdict{Action: "boost", Confidence: 75}); drop || w != 1.25 || down || note != "" {
+		t.Fatalf("boost should weight 1.25x: got (w=%v drop=%v down=%v note=%q)", w, drop, down, note)
 	}
-	if closeNow, tighten, down := weightedPositionOutcome(reviewVerdict{Action: "exit", Confidence: 90}); !closeNow || tighten || down {
-		t.Fatalf("exit 90%% should close: got (%v,%v,%v)", closeNow, tighten, down)
+	if closeNow, tighten, down, note := weightedPositionOutcome(reviewVerdict{Action: "exit", Confidence: 90}); !closeNow || tighten || down || note != "" {
+		t.Fatalf("exit 90%% should close: got (%v,%v,%v,%q)", closeNow, tighten, down, note)
 	}
-	if closeNow, tighten, down := weightedPositionOutcome(reviewVerdict{Action: "exit", Confidence: 78}); closeNow || !tighten || !down {
-		t.Fatalf("exit 78%% should downgrade to tighten: got (%v,%v,%v)", closeNow, tighten, down)
+	if closeNow, tighten, down, note := weightedPositionOutcome(reviewVerdict{Action: "exit", Confidence: 78}); closeNow || !tighten || !down || note != "" {
+		t.Fatalf("exit 78%% should downgrade to tighten: got (%v,%v,%v,%q)", closeNow, tighten, down, note)
 	}
 }
 
@@ -290,8 +292,155 @@ func TestApplyReviewVerdictsEnforceClosesShort(t *testing.T) {
 	positions := []kernel.PositionInfo{{Symbol: "SOLUSDT", Side: "short", EntryPrice: 60, MarkPrice: 62, Quantity: 1}}
 	verdicts := map[string]reviewVerdict{"SOLUSDT": {Action: "exit", Confidence: 90, Reasoning: "major catalyst"}}
 	rec := &store.DecisionRecord{}
-	at.applyReviewVerdicts(nil, positions, verdicts, func(string, ...interface{}) {}, rec)
+	at.applyReviewVerdicts(nil, positions, verdicts, nil, store.DailyTrendConfig{}, func(string, ...interface{}) {}, rec)
 	if len(mock.closeShortCalls) != 1 || mock.closeShortCalls[0].symbol != "SOLUSDT" {
 		t.Fatalf("enforce mode exit must close short via CloseShort, got %+v", mock.closeShortCalls)
+	}
+}
+
+func TestDailyReviewSystemPromptSeparatesCandidateAndPositionEnums(t *testing.T) {
+	for _, want := range []string{
+		"STRICT ACTION ENUM RULES",
+		`MUST ONLY use one of: "boost", "approve", "caution", "reject"`,
+		`NEVER output "hold", "tighten", or "exit" for a candidate`,
+		`MUST ONLY use one of: "hold", "tighten", "exit"`,
+		`NEVER output "boost", "approve", "caution", or "reject" for an open position`,
+		`use "tighten" — NEVER "caution" or "reject"`,
+		`"action": "approve"`,
+		`"action": "tighten"`,
+	} {
+		if !strings.Contains(dailyReviewSystemPrompt, want) {
+			t.Errorf("dailyReviewSystemPrompt missing %q", want)
+		}
+	}
+	// Verify the embedded JSON example parses cleanly and demonstrates both enums.
+	parsed, _, err := parseReviewVerdicts(dailyReviewSystemPrompt)
+	if err != nil {
+		t.Fatalf("prompt JSON example failed to parse: %v", err)
+	}
+	if parsed["XMRUSDT"].Action != "approve" || parsed["JOEUSDT"].Action != "tighten" {
+		t.Fatalf("prompt JSON example should demonstrate candidate approve and open-position tighten, got %+v", parsed)
+	}
+}
+
+func TestWeightedOutcomeDefensiveCrossEnumMapping(t *testing.T) {
+	// Open position cross-emissions: caution and reject MUST map to tighten (never silent hold, never market exit).
+	if closeNow, tighten, down, note := weightedPositionOutcome(reviewVerdict{Action: "caution", Confidence: 90}); closeNow || !tighten || down || !strings.Contains(note, `mapped position verdict "caution" -> "tighten"`) {
+		t.Fatalf("position caution -> got (%v,%v,%v,%q), want tighten with warning note", closeNow, tighten, down, note)
+	}
+	if closeNow, tighten, down, note := weightedPositionOutcome(reviewVerdict{Action: "reject", Confidence: 95}); closeNow || !tighten || down || !strings.Contains(note, `mapped position verdict "reject" -> "tighten"`) {
+		t.Fatalf("position reject -> got (%v,%v,%v,%q), want tighten (NOT closeNow) with warning note", closeNow, tighten, down, note)
+	}
+	for _, action := range []string{"boost", "approve"} {
+		if closeNow, tighten, down, note := weightedPositionOutcome(reviewVerdict{Action: action, Confidence: 70}); closeNow || tighten || down || !strings.Contains(note, `mapped position verdict`) {
+			t.Fatalf("position %q -> got (%v,%v,%v,%q), want hold with warning note", action, closeNow, tighten, down, note)
+		}
+	}
+	if closeNow, tighten, down, note := weightedPositionOutcome(reviewVerdict{Action: "reduce", Confidence: 80}); closeNow || tighten || down || !strings.Contains(note, `unrecognized position verdict "reduce"`) {
+		t.Fatalf("position unknown -> got (%v,%v,%v,%q), want hold with unrecognized warning", closeNow, tighten, down, note)
+	}
+	if closeNow, tighten, down, note := weightedPositionOutcome(reviewVerdict{Action: "hold", Confidence: 75}); closeNow || tighten || down || note != "" {
+		t.Fatalf("position hold -> got (%v,%v,%v,%q), want silent hold", closeNow, tighten, down, note)
+	}
+
+	// Candidate cross-emissions: tighten -> caution (0.5x), exit -> reject (>=80% veto / <80% 0.5x), hold/unknown -> approve with warning.
+	if w, drop, down, note := weightedCandidateOutcome(reviewVerdict{Action: "tighten", Confidence: 75}); w != 0.5 || drop || down || !strings.Contains(note, `mapped candidate verdict "tighten" -> "caution"`) {
+		t.Fatalf("candidate tighten -> got (%v,%v,%v,%q), want 0.5x with warning", w, drop, down, note)
+	}
+	if w, drop, down, note := weightedCandidateOutcome(reviewVerdict{Action: "exit", Confidence: 85}); w != 0 || !drop || down || !strings.Contains(note, `mapped candidate verdict "exit" -> "reject"`) {
+		t.Fatalf("candidate exit 85%% -> got (%v,%v,%v,%q), want veto with warning", w, drop, down, note)
+	}
+	if w, drop, down, note := weightedCandidateOutcome(reviewVerdict{Action: "exit", Confidence: 70}); w != 0.5 || drop || !down || !strings.Contains(note, `mapped candidate verdict "exit" -> "reject"`) {
+		t.Fatalf("candidate exit 70%% -> got (%v,%v,%v,%q), want downgraded 0.5x with warning", w, drop, down, note)
+	}
+	if w, drop, down, note := weightedCandidateOutcome(reviewVerdict{Action: "hold", Confidence: 70}); w != 1.0 || drop || down || !strings.Contains(note, `mapped candidate verdict "hold" -> "approve"`) {
+		t.Fatalf("candidate hold -> got (%v,%v,%v,%q), want 1.0x with warning", w, drop, down, note)
+	}
+	if w, drop, down, note := weightedCandidateOutcome(reviewVerdict{Action: "unknown_verb", Confidence: 60}); w != 1.0 || drop || down || !strings.Contains(note, `unrecognized candidate verdict "unknown_verb"`) {
+		t.Fatalf("candidate unknown -> got (%v,%v,%v,%q), want 1.0x with unrecognized warning", w, drop, down, note)
+	}
+}
+
+func TestApplyReviewVerdictsEnforceDefensiveCrossEnumMapping(t *testing.T) {
+	now := time.Date(2026, 12, 24, 0, 1, 0, 0, time.UTC)
+	entryMs := now.Add(-5 * 24 * time.Hour).UnixMilli()
+	longBars := []market.Kline{
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 4000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 3000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 2000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 1000},
+		{High: 112, Low: 108, Close: 110, CloseTime: entryMs + 1000},
+	}
+	shortBars := []market.Kline{
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 4000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 3000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 2000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 1000},
+		{High: 82, Low: 78, Close: 80, CloseTime: entryMs + 1000},
+	}
+	wantLongStop := 110 - 2.0*wilderATR(longBars, 3)
+	wantShortStop := 80 + 2.0*wilderATR(shortBars, 3)
+
+	mock := &fakeDailyTrendTrader{
+		openOrders: map[string][]types.OpenOrder{
+			"JOEUSDT":  {{Symbol: "JOEUSDT", PositionSide: "LONG", Type: "STOP_MARKET", StopPrice: wantLongStop - 6.0}},
+			"ETHUSDT":  {{Symbol: "ETHUSDT", PositionSide: "LONG", Type: "STOP_MARKET", StopPrice: wantLongStop - 6.0}},
+			"SOLUSDT":  {{Symbol: "SOLUSDT", PositionSide: "SHORT", Type: "STOP_MARKET", StopPrice: wantShortStop + 6.0}},
+			"ADAUSDT":  {{Symbol: "ADAUSDT", PositionSide: "LONG", Type: "STOP_MARKET", StopPrice: wantLongStop - 6.0}},
+		},
+	}
+	at := &AutoTrader{trader: mock}
+	cands := []dailyCandidate{
+		{symbol: "EXITCAND", side: "long"},
+		{symbol: "TIGHTCAND", side: "long"},
+		{symbol: "UNKCAND", side: "short"},
+	}
+	positions := []kernel.PositionInfo{
+		{Symbol: "JOEUSDT", Side: "long", EntryPrice: 100, MarkPrice: 108, Quantity: 1, UpdateTime: entryMs},
+		{Symbol: "ETHUSDT", Side: "long", EntryPrice: 100, MarkPrice: 108, Quantity: 1, UpdateTime: entryMs},
+		{Symbol: "SOLUSDT", Side: "short", EntryPrice: 100, MarkPrice: 82, Quantity: 1, UpdateTime: entryMs},
+		{Symbol: "ADAUSDT", Side: "long", EntryPrice: 100, MarkPrice: 108, Quantity: 1, UpdateTime: entryMs},
+	}
+	verdicts := map[string]reviewVerdict{
+		"EXITCAND":  {Action: "exit", Confidence: 85, Reasoning: "hack"},
+		"TIGHTCAND": {Action: "tighten", Confidence: 70, Reasoning: "crowded"},
+		"UNKCAND":   {Action: "bogus", Confidence: 50, Reasoning: "unclear"},
+		"JOEUSDT":   {Action: "caution", Confidence: 90, Reasoning: "crowded long"},
+		"ETHUSDT":   {Action: "reject", Confidence: 90, Reasoning: "do not add"},
+		"SOLUSDT":   {Action: "caution", Confidence: 85, Reasoning: "squeeze risk"},
+		"ADAUSDT":   {Action: "weird", Confidence: 60, Reasoning: "unknown"},
+	}
+	cfg := store.DailyTrendConfig{ATRDays: 3, ATRMultiple: 3.0, ShortATRMultiple: 2.5, BreakevenR: -1}
+	var logs []string
+	logf := func(f string, args ...interface{}) { logs = append(logs, fmt.Sprintf(f, args...)) }
+	kept := at.applyReviewVerdicts(cands, positions, verdicts, func(sym string) ([]market.Kline, error) {
+		if sym == "SOLUSDT" {
+			return shortBars, nil
+		}
+		return longBars, nil
+	}, cfg, logf, &store.DecisionRecord{})
+
+	if len(kept) != 2 || kept[0].symbol != "TIGHTCAND" || kept[1].symbol != "UNKCAND" {
+		t.Fatalf("enforce kept = %+v, want EXITCAND dropped and TIGHTCAND/UNKCAND kept", kept)
+	}
+	if len(mock.closeLongCalls) != 0 || len(mock.closeShortCalls) != 0 {
+		t.Fatalf("caution/reject on open positions must NEVER market-close: closeLong=%+v closeShort=%+v", mock.closeLongCalls, mock.closeShortCalls)
+	}
+	if len(mock.setStopCalls) != 3 {
+		t.Fatalf("expected 3 tightened stops (JOEUSDT, ETHUSDT, SOLUSDT), got %+v", mock.setStopCalls)
+	}
+	joinedLogs := strings.Join(logs, "\n")
+	for _, want := range []string{
+		`EXITCAND long: WARNING AI enforce review mapped candidate verdict "exit" -> "reject"`,
+		`TIGHTCAND long: WARNING AI enforce review mapped candidate verdict "tighten" -> "caution"`,
+		`UNKCAND short: WARNING AI enforce review unrecognized candidate verdict "bogus"`,
+		`JOEUSDT long: WARNING AI enforce review mapped position verdict "caution" -> "tighten"`,
+		`ETHUSDT long: WARNING AI enforce review mapped position verdict "reject" -> "tighten"`,
+		`SOLUSDT short: WARNING AI enforce review mapped position verdict "caution" -> "tighten"`,
+		`ADAUSDT long: WARNING AI enforce review unrecognized position verdict "weird"`,
+	} {
+		if !strings.Contains(joinedLogs, want) {
+			t.Errorf("enforce logs missing %q\n---\n%s", want, joinedLogs)
+		}
 	}
 }

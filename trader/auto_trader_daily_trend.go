@@ -297,7 +297,7 @@ func (at *AutoTrader) runDailyTrendCycle(ctx *kernel.Context, record *store.Deci
 					if !freshReview {
 						positionsForAction = nil
 					}
-					cands = at.applyReviewVerdicts(cands, positionsForAction, at.dailyReviewedVerdicts, logf, record)
+					cands = at.applyReviewVerdicts(cands, positionsForAction, at.dailyReviewedVerdicts, bars, cfg, logf, record)
 				case reviewWeighted:
 					positionsForAction := activePositions
 					if !freshReview {
@@ -595,22 +595,66 @@ func (at *AutoTrader) openDailyBreakouts(ctx *kernel.Context, cfg store.DailyTre
 	}
 }
 
+// dailyTrendTightStopATRMultiple returns the ATR multiple used when AI review
+// tightens a trailing stop (capped at weightedTightStopATRMultiple = 2.0, or
+// the configured base multiple when already tighter than 2.0).
+func dailyTrendTightStopATRMultiple(cfg store.DailyTrendConfig, side string) float64 {
+	base := dailyTrendATRMultipleForSide(cfg, side)
+	if base > 0 && base < weightedTightStopATRMultiple {
+		return base
+	}
+	return weightedTightStopATRMultiple
+}
+
 // applyReviewVerdicts acts on the AI's verdicts in enforce mode: rejected
-// candidates are dropped and "exit" positions (long or short) are closed at market.
+// candidates (including cross-emitted "exit") are dropped, "exit" positions
+// (long or short) are closed at market, and "tighten" (including defensively
+// mapped "caution"/"reject") tightens the stop to 2xATR.
 func (at *AutoTrader) applyReviewVerdicts(cands []dailyCandidate, positions []kernel.PositionInfo, verdicts map[string]reviewVerdict,
+	bars func(string) ([]market.Kline, error), cfg store.DailyTrendConfig,
 	logf func(string, ...interface{}), record *store.DecisionRecord) []dailyCandidate {
 	kept := cands[:0]
 	for _, c := range cands {
-		if v, ok := verdicts[c.symbol]; ok && v.Action == "reject" {
-			logf("%s %s: signal dropped by the AI review: %s", c.symbol, normalizeDailyTrendSide(c.side), v.Reasoning)
+		v, ok := verdicts[c.symbol]
+		if !ok {
+			kept = append(kept, c)
+			continue
+		}
+		side := normalizeDailyTrendSide(c.side)
+		effective, mappedNote := normalizeCandidateVerdict(v.Action)
+		if mappedNote != "" {
+			logf("%s %s: WARNING AI enforce review %s (%d%%): %s", c.symbol, side, mappedNote, v.Confidence, v.Reasoning)
+		}
+		if effective == "reject" {
+			logf("%s %s: signal dropped by the AI review (%s %d%%): %s", c.symbol, side, v.Action, v.Confidence, v.Reasoning)
 			continue
 		}
 		kept = append(kept, c)
 	}
 	for _, p := range positions {
 		side := strings.ToLower(strings.TrimSpace(p.Side))
-		if v, ok := verdicts[p.Symbol]; ok && (side == "long" || side == "short") && v.Action == "exit" {
+		if side != "long" && side != "short" {
+			continue
+		}
+		v, ok := verdicts[p.Symbol]
+		if !ok {
+			continue
+		}
+		effective, mappedNote := normalizePositionVerdict(v.Action)
+		if mappedNote != "" {
+			logf("%s %s: WARNING AI enforce review %s (%d%%): %s", p.Symbol, side, mappedNote, v.Confidence, v.Reasoning)
+		}
+		switch effective {
+		case "exit":
 			at.closeDailyTrendPosition(p, "AI review exit: "+v.Reasoning, logf, record)
+		case "tighten":
+			tightMult := dailyTrendTightStopATRMultiple(cfg, side)
+			logf("%s %s: AI enforce review tightening stop to %.1f×ATR (%d%%): %s", p.Symbol, side, tightMult, v.Confidence, v.Reasoning)
+			if bars != nil {
+				at.updateDailyTrendStop(p, cfg, tightMult, "AI-tightened stop", bars, logf, record)
+			} else {
+				logf("%s %s: WARNING AI enforce review stop tighten skipped (no daily bars provider)", p.Symbol, side)
+			}
 		}
 	}
 	return kept
@@ -620,7 +664,8 @@ func (at *AutoTrader) applyReviewVerdicts(cands []dailyCandidate, positions []ke
 // "weighted" mode: high-confidence rejects drop candidates, lower-confidence
 // rejects or cautions halve size (0.5x), boosts raise size (1.25x), and open
 // positions (long or short) either tighten stops (2xATR) or close on
-// high-confidence exits.
+// high-confidence exits. Cross-emitted or unrecognized verdicts are defensively
+// mapped and explicitly logged so nothing fails silently.
 func (at *AutoTrader) applyWeightedReviewVerdicts(cands []dailyCandidate, positions []kernel.PositionInfo,
 	verdicts map[string]reviewVerdict, bars func(string) ([]market.Kline, error), cfg store.DailyTrendConfig,
 	logf func(string, ...interface{}), record *store.DecisionRecord) ([]dailyCandidate, map[string]float64) {
@@ -632,18 +677,23 @@ func (at *AutoTrader) applyWeightedReviewVerdicts(cands []dailyCandidate, positi
 			kept = append(kept, c)
 			continue
 		}
-		w, drop, downgraded := weightedCandidateOutcome(v)
+		side := normalizeDailyTrendSide(c.side)
+		w, drop, downgraded, mappedNote := weightedCandidateOutcome(v)
+		if mappedNote != "" {
+			logf("%s %s: WARNING AI weighted review %s (%d%%): %s",
+				c.symbol, side, mappedNote, v.Confidence, v.Reasoning)
+		}
 		if drop {
 			logf("%s %s: signal vetoed by AI weighted review (%s %d%%): %s",
-				c.symbol, normalizeDailyTrendSide(c.side), v.Action, v.Confidence, v.Reasoning)
+				c.symbol, side, v.Action, v.Confidence, v.Reasoning)
 			continue
 		}
 		if downgraded {
-			logf("%s %s: AI reject (%d%% < %d%%) downgraded to %.2fx caution weight: %s",
-				c.symbol, normalizeDailyTrendSide(c.side), v.Confidence, weightedRejectMinConfidence, w, v.Reasoning)
+			logf("%s %s: AI %s (%d%% < %d%%) downgraded to %.2fx caution weight: %s",
+				c.symbol, side, v.Action, v.Confidence, weightedRejectMinConfidence, w, v.Reasoning)
 		} else if w != 1.0 {
 			logf("%s %s: AI weighted review applied %.2fx weight (%s %d%%): %s",
-				c.symbol, normalizeDailyTrendSide(c.side), w, v.Action, v.Confidence, v.Reasoning)
+				c.symbol, side, w, v.Action, v.Confidence, v.Reasoning)
 		}
 		weights[c.symbol] = w
 		kept = append(kept, c)
@@ -657,8 +707,12 @@ func (at *AutoTrader) applyWeightedReviewVerdicts(cands []dailyCandidate, positi
 		if !ok {
 			continue
 		}
-		tightMult := math.Min(dailyTrendATRMultipleForSide(cfg, side), weightedTightStopATRMultiple)
-		closeNow, tighten, downgraded := weightedPositionOutcome(v)
+		tightMult := dailyTrendTightStopATRMultiple(cfg, side)
+		closeNow, tighten, downgraded, mappedNote := weightedPositionOutcome(v)
+		if mappedNote != "" {
+			logf("%s %s: WARNING AI weighted review %s (%d%%): %s",
+				p.Symbol, side, mappedNote, v.Confidence, v.Reasoning)
+		}
 		switch {
 		case closeNow:
 			at.closeDailyTrendPosition(p, fmt.Sprintf("AI weighted exit (%d%%): %s", v.Confidence, v.Reasoning), logf, record)
@@ -669,7 +723,11 @@ func (at *AutoTrader) applyWeightedReviewVerdicts(cands []dailyCandidate, positi
 			} else {
 				logf("%s %s: AI review tightening stop to %.1f×ATR (%d%%): %s", p.Symbol, side, tightMult, v.Confidence, v.Reasoning)
 			}
-			at.updateDailyTrendStop(p, cfg, tightMult, "AI-tightened stop", bars, logf, record)
+			if bars != nil {
+				at.updateDailyTrendStop(p, cfg, tightMult, "AI-tightened stop", bars, logf, record)
+			} else {
+				logf("%s %s: WARNING AI weighted review stop tighten skipped (no daily bars provider)", p.Symbol, side)
+			}
 		}
 	}
 	return kept, weights

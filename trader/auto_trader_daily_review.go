@@ -46,8 +46,13 @@ How the system trades:
 - STRUCTURAL DEATH CROSS BEAR REGIME (BTC < EMA50 and EMA50 < EMA200): shorts liquid top-10 majors on downtrend pullback/breakdown signals. The stop sits above entry and trails the lowest daily close downward; any open short is closed immediately if BTC closes back above EMA50.
 Macro regime gating, extreme-greed/extreme-fear brakes, and deeply-negative funding filters are ALREADY enforced by code. Expect a win rate near 35-45%: most trades lose a little and the profit comes from a few large trends. Never reject a LONG breakout for being "already up" or "overbought", and never reject a SHORT signal solely for being "already down" or "oversold".
 
-Your verdict directly sets the sentiment/news weight on each signal. Check the Direction (LONG or SHORT) of every item carefully!
-For each CANDIDATE, choose one of four actions:
+Your verdict directly sets the sentiment/news weight on each signal. Check BOTH the section type ("## Candidate ..." vs "## Open position ...") AND the Direction (LONG or SHORT) of every item carefully!
+
+STRICT ACTION ENUM RULES (NEVER MIX THE TWO SETS):
+- Items titled "## Candidate ..." MUST ONLY use one of: "boost", "approve", "caution", "reject". NEVER output "hold", "tighten", or "exit" for a candidate.
+- Items titled "## Open position ..." MUST ONLY use one of: "hold", "tighten", "exit". NEVER output "boost", "approve", "caution", or "reject" for an open position (to reduce risk on a crowded open position, use "tighten" — NEVER "caution" or "reject").
+
+CANDIDATE verdicts (ONLY for "## Candidate ..." items — choose one of four):
 - "boost" (1.25x size):
   - LONG: ONLY when there is a concrete positive coin-specific catalyst (major exchange listing, protocol milestone, verified adoption/partnership) AND long positioning is not severely overcrowded.
   - SHORT: ONLY when there is a concrete bearish coin-specific catalyst (hack/exploit, delisting, major imminent token unlock, insider/foundation distribution, severe regulatory/legal action) AND short positioning is not severely overcrowded.
@@ -59,15 +64,18 @@ For each CANDIDATE, choose one of four actions:
   - LONG: ONLY for concrete, severe adverse coin-specific event risk (hacks/exploits, protocol failures/halts, delistings, major regulatory/legal action, large imminent unlocks, insider selling, depegs) OR an ACUTE 24h systemic crash (exchange insolvency/halt, stablecoin depeg, sudden >8-10% single-day BTC crash).
   - SHORT: ONLY for a concrete major bullish coin-specific shock catalyst (surprise major listing/ETF approval, landmark partnership/buyback, sudden protocol rescue) OR severe short-squeeze / deeply negative funding crowding where entering a short is dangerous.
 
-For each OPEN POSITION, choose one of three actions:
+OPEN POSITION verdicts (ONLY for "## Open position ..." items — choose one of three):
 - "hold" (default): keep the standard trailing chandelier stop.
-- "tighten": tighten the trailing stop to 2xATR to protect gains — for LONG on material negative coin-specific news or blow-off euphoria/crowding; for SHORT on emerging short-squeeze risk (negative funding crowding + OI spike + sharp bounce) or material bullish coin-specific news.
+- "tighten": tighten the trailing stop to 2xATR to protect gains or reduce risk — for LONG on material negative coin-specific news or blow-off euphoria/crowded long positioning; for SHORT on emerging short-squeeze risk (negative funding crowding + OI spike + sharp bounce) or material bullish coin-specific news.
 - "exit" (requires confidence >= 85): immediate market close ONLY for a NEW catastrophic contradictory event — for LONG: hack, exploit, delisting, protocol halt, or active exchange/stablecoin crisis; for SHORT: surprise ETF/major listing/buyback shock or active violent short-squeeze cascade where waiting for the trailing stop is unsafe.
 
 CRITICAL: Do NOT reject or exit solely because BTC is in a multi-week trend or because Fear & Greed is elevated/depressed — macro regime and sentiment brakes are already enforced in code. Never invent news or numbers; if a section is missing, say so and judge on what is there.
 
-Output only a JSON array, one object per symbol, exactly these fields:
-[{"symbol": "XMRUSDT", "action": "approve", "confidence": 70, "reasoning": "at most two sentences citing the data", "leverage": null, "position_size_usd": null, "stop_loss": null, "take_profit": null, "price": null, "quantity": null, "risk_usd": null}]`
+Output only a JSON array, one object per symbol, using candidate actions ("boost"|"approve"|"caution"|"reject") ONLY for candidates and open-position actions ("hold"|"tighten"|"exit") ONLY for open positions, with exactly these fields:
+[
+  {"symbol": "XMRUSDT", "action": "approve", "confidence": 70, "reasoning": "Candidate example: clean breakout with no adverse news.", "leverage": null, "position_size_usd": null, "stop_loss": null, "take_profit": null, "price": null, "quantity": null, "risk_usd": null},
+  {"symbol": "JOEUSDT", "action": "tighten", "confidence": 85, "reasoning": "Open position example: crowded funding and rising L/S ratio warrant tightening stop to 2xATR.", "leverage": null, "position_size_usd": null, "stop_loss": null, "take_profit": null, "price": null, "quantity": null, "risk_usd": null}
+]`
 
 // reviewVerdict is the AI's call on one symbol.
 type reviewVerdict struct {
@@ -124,6 +132,20 @@ func (at *AutoTrader) reviewDailyTrend(mode string, cands []dailyCandidate, posi
 		logf("AI review (%s) %s → %s (%d%%): %s", mode, sym, v.Action, v.Confidence, v.Reasoning)
 		record.Decisions = append(record.Decisions, store.DecisionAction{Action: "review_" + v.Action, Symbol: sym,
 			Confidence: v.Confidence, Reasoning: v.Reasoning, Timestamp: time.Now().UTC(), Success: true})
+	}
+	for _, c := range cands {
+		if _, ok := verdicts[c.symbol]; !ok {
+			logf("AI review (%s) WARNING: no usable verdict returned for candidate %s", mode, c.symbol)
+		}
+	}
+	for _, p := range positions {
+		side := strings.ToLower(strings.TrimSpace(p.Side))
+		if side != "long" && side != "short" {
+			continue
+		}
+		if _, ok := verdicts[p.Symbol]; !ok {
+			logf("AI review (%s) WARNING: no usable verdict returned for open position %s (%s)", mode, p.Symbol, side)
+		}
 	}
 	return verdicts
 }
@@ -190,39 +212,86 @@ func defaultVerdictWeight(action string) float64 {
 	}
 }
 
-// weightedCandidateOutcome maps an AI verdict to its effective sizing weight
-// in "weighted" mode. A reject below weightedRejectMinConfidence is downgraded
-// to 0.5x caution rather than vetoing a breakout outright.
-func weightedCandidateOutcome(v reviewVerdict) (weight float64, drop bool, downgraded bool) {
-	switch v.Action {
-	case "reject":
-		if v.Confidence >= weightedRejectMinConfidence {
-			return 0, true, false
-		}
-		return 0.5, false, true
-	case "caution":
-		return 0.5, false, false
-	case "boost":
-		return 1.25, false, false
+// normalizeCandidateVerdict maps an AI action emitted for a new entry candidate
+// into the valid candidate enum (boost | approve | caution | reject). Cross-
+// emitted open-position actions and unrecognized strings return a safe
+// defensive mapping plus a non-empty warning so nothing fails silently.
+func normalizeCandidateVerdict(rawAction string) (effective string, warning string) {
+	action := strings.ToLower(strings.TrimSpace(rawAction))
+	switch action {
+	case "approve", "boost", "caution", "reject":
+		return action, ""
+	case "tighten":
+		return "caution", `mapped candidate verdict "tighten" -> "caution"`
+	case "exit":
+		return "reject", `mapped candidate verdict "exit" -> "reject"`
+	case "hold":
+		return "approve", `mapped candidate verdict "hold" -> "approve"`
 	default:
-		return 1.0, false, false
+		return "approve", fmt.Sprintf("unrecognized candidate verdict %q -> treated as \"approve\"", rawAction)
 	}
 }
 
-// weightedPositionOutcome maps an AI verdict for an open long position in
-// "weighted" mode: exit requires >= weightedExitMinConfidence, otherwise it
-// downgrades to tightening the chandelier stop to 2xATR.
-func weightedPositionOutcome(v reviewVerdict) (closeNow bool, tighten bool, downgraded bool) {
-	switch v.Action {
+// normalizePositionVerdict maps an AI action emitted for an open position into
+// the valid position enum (hold | tighten | exit). Misused entry-risk actions
+// ("caution", "reject") defensively map to "tighten" (2.0xATR) instead of
+// silently falling through to "hold", and any other non-position action returns
+// an explicit warning.
+func normalizePositionVerdict(rawAction string) (effective string, warning string) {
+	action := strings.ToLower(strings.TrimSpace(rawAction))
+	switch action {
+	case "hold", "tighten", "exit":
+		return action, ""
+	case "caution":
+		return "tighten", `mapped position verdict "caution" -> "tighten"`
+	case "reject":
+		return "tighten", `mapped position verdict "reject" -> "tighten"`
+	case "boost", "approve":
+		return "hold", fmt.Sprintf("mapped position verdict %q -> \"hold\"", action)
+	default:
+		return "hold", fmt.Sprintf("unrecognized position verdict %q -> treated as \"hold\"", rawAction)
+	}
+}
+
+// weightedCandidateOutcome maps an AI verdict to its effective sizing weight
+// in "weighted" mode. A reject (or cross-emitted exit) below
+// weightedRejectMinConfidence is downgraded to 0.5x caution rather than vetoing
+// a breakout outright. Non-empty mappedNote indicates a defensive enum mapping
+// or unrecognized action that callers should log as a warning.
+func weightedCandidateOutcome(v reviewVerdict) (weight float64, drop bool, downgraded bool, mappedNote string) {
+	effective, note := normalizeCandidateVerdict(v.Action)
+	switch effective {
+	case "reject":
+		if v.Confidence >= weightedRejectMinConfidence {
+			return 0, true, false, note
+		}
+		return 0.5, false, true, note
+	case "caution":
+		return 0.5, false, false, note
+	case "boost":
+		return 1.25, false, false, note
+	default:
+		return 1.0, false, false, note
+	}
+}
+
+// weightedPositionOutcome maps an AI verdict for an open position (long or
+// short) in "weighted" mode: exit requires >= weightedExitMinConfidence,
+// otherwise it downgrades to tightening the chandelier stop to 2xATR. Misused
+// entry actions ("caution", "reject") defensively map to tighten with a
+// non-empty mappedNote so risk-reduction verdicts are never silently dropped.
+func weightedPositionOutcome(v reviewVerdict) (closeNow bool, tighten bool, downgraded bool, mappedNote string) {
+	effective, note := normalizePositionVerdict(v.Action)
+	switch effective {
 	case "exit":
 		if v.Confidence >= weightedExitMinConfidence {
-			return true, false, false
+			return true, false, false, note
 		}
-		return false, true, true
+		return false, true, true, note
 	case "tighten":
-		return false, true, false
+		return false, true, false, note
 	default:
-		return false, false, false
+		return false, false, false, note
 	}
 }
 
@@ -359,6 +428,7 @@ func buildReviewDossier(c reviewContext) string {
 				sb.WriteString(fmt.Sprintf("## Candidate %s — %s\n", coin.symbol, coin.candidate.reason))
 				sb.WriteString("Direction: LONG\n")
 			}
+			sb.WriteString("Allowed actions: boost | approve | caution | reject\n")
 		case coin.position != nil:
 			p := coin.position
 			side := strings.ToLower(strings.TrimSpace(p.Side))
@@ -381,6 +451,7 @@ func buildReviewDossier(c reviewContext) string {
 				sb.WriteString(fmt.Sprintf("## Open position %s — entry %.6g, mark %.6g (%+.2f%%)%s\n", coin.symbol, p.EntryPrice, p.MarkPrice, pnl, held))
 				sb.WriteString("Direction: LONG\n")
 			}
+			sb.WriteString("Allowed actions: hold | tighten | exit\n")
 		}
 		if line := trendLine(coin.symbol, coin.bars); line != "" {
 			sb.WriteString(line + "\n")

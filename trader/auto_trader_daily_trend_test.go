@@ -1389,3 +1389,155 @@ func TestDailyTrendBreakevenRatchetLongAndShort(t *testing.T) {
 		t.Fatalf("zero entryMs must fall back safely: got (%.6f, %v), want plain (%.6f, false)", candZero, appliedZero, plainLong)
 	}
 }
+
+// Regression for 2026-12-24 08:01 CST JOEUSDT incident: AI weighted review
+// emitted candidate action "caution" (90%) on open LONG JOEUSDT, which used to
+// fall through weightedPositionOutcome's default branch into a silent "hold".
+// Verifies end-to-end stop tightening for caution/reject on LONG & SHORT
+// positions, reverse cross-emissions (tighten/exit/hold) on candidates, and
+// explicit warning logs for every mapped or unrecognized verdict.
+func TestApplyWeightedReviewVerdictsCrossEnumPositionAndCandidateMapping(t *testing.T) {
+	now := time.Date(2026, 12, 24, 0, 1, 18, 0, time.UTC)
+	entryMs := now.Add(-10 * 24 * time.Hour).UnixMilli()
+
+	// Build JOEUSDT bars matching the live geometry: constant TR = 0.00237 so
+	// Wilder ATR(3) = 0.00237, best close since entry = 0.02507 ->
+	// 2.0xATR tightened stop = 0.02507 - 2*0.00237 = 0.02033 (vs old 0.02008, +1.25%).
+	joeBars := []market.Kline{
+		{High: 0.024845, Low: 0.022475, Close: 0.02366, CloseTime: entryMs - 4000},
+		{High: 0.024845, Low: 0.022475, Close: 0.02366, CloseTime: entryMs - 3000},
+		{High: 0.024845, Low: 0.022475, Close: 0.02366, CloseTime: entryMs - 2000},
+		{High: 0.024845, Low: 0.022475, Close: 0.02366, CloseTime: entryMs - 1000},
+		{High: 0.02603, Low: 0.02366, Close: 0.02507, CloseTime: entryMs + 1000},  // TR = 0.00237
+		{High: 0.02507, Low: 0.02270, Close: 0.02380, CloseTime: entryMs + 2000},  // TR = 0.00237
+		{High: 0.02380, Low: 0.02143, Close: 0.02138, CloseTime: entryMs + 3000},  // TR = 0.00237
+	}
+	joeATR := wilderATR(joeBars, 3)
+	wantJoeStop := 0.02507 - 2.0*joeATR // 0.02033
+
+	// SHORT bars: constant range ±2 -> ATR(3)=4, lowest close since entry=80 -> 2.0xATR short stop = 88.
+	shortBars := []market.Kline{
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 4000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 3000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 2000},
+		{High: 102, Low: 98, Close: 100, CloseTime: entryMs - 1000},
+		{High: 82, Low: 78, Close: 80, CloseTime: entryMs + 1000},
+	}
+	wantShortStop := 80 + 2.0*wilderATR(shortBars, 3)
+
+	mock := &fakeDailyTrendTrader{
+		openOrders: map[string][]types.OpenOrder{
+			"JOEUSDT":  {{Symbol: "JOEUSDT", PositionSide: "LONG", Type: "STOP_MARKET", StopPrice: 0.02008}},
+			"ETHUSDT":  {{Symbol: "ETHUSDT", PositionSide: "LONG", Type: "STOP_MARKET", StopPrice: 0.02008}},
+			"SOLUSDT":  {{Symbol: "SOLUSDT", PositionSide: "SHORT", Type: "STOP_MARKET", StopPrice: wantShortStop + 5.0}},
+			"AVAXUSDT": {{Symbol: "AVAXUSDT", PositionSide: "SHORT", Type: "STOP_MARKET", StopPrice: wantShortStop + 5.0}},
+			"ADAUSDT":  {{Symbol: "ADAUSDT", PositionSide: "LONG", Type: "STOP_MARKET", StopPrice: 0.02008}},
+			"DOTUSDT":  {{Symbol: "DOTUSDT", PositionSide: "LONG", Type: "STOP_MARKET", StopPrice: 0.02008}},
+		},
+	}
+	at := &AutoTrader{trader: mock}
+
+	cands := []dailyCandidate{
+		{symbol: "BNBUSDT", side: "short"},  // tighten -> caution (0.5x)
+		{symbol: "XRPUSDT", side: "short"},  // exit 85% -> reject (0.0x drop)
+		{symbol: "LINKUSDT", side: "short"}, // exit 70% -> reject downgraded to 0.5x
+		{symbol: "LTCUSDT", side: "long"},   // hold -> approve (1.0x) with warning
+		{symbol: "UNIUSDT", side: "long"},   // unknown -> approve (1.0x) with warning
+	}
+	positions := []kernel.PositionInfo{
+		{Symbol: "JOEUSDT", Side: "long", EntryPrice: 0.02366, MarkPrice: 0.0213955, Quantity: 444, UpdateTime: entryMs},
+		{Symbol: "ETHUSDT", Side: "long", EntryPrice: 0.02366, MarkPrice: 0.0213955, Quantity: 100, UpdateTime: entryMs},
+		{Symbol: "SOLUSDT", Side: "short", EntryPrice: 100, MarkPrice: 82, Quantity: 1, UpdateTime: entryMs},
+		{Symbol: "AVAXUSDT", Side: "short", EntryPrice: 100, MarkPrice: 82, Quantity: 1, UpdateTime: entryMs},
+		{Symbol: "ADAUSDT", Side: "long", EntryPrice: 0.02366, MarkPrice: 0.0213955, Quantity: 100, UpdateTime: entryMs},
+		{Symbol: "DOTUSDT", Side: "long", EntryPrice: 0.02366, MarkPrice: 0.0213955, Quantity: 100, UpdateTime: entryMs},
+	}
+	verdicts := map[string]reviewVerdict{
+		"BNBUSDT":  {Action: "tighten", Confidence: 75, Reasoning: "crowded short"},
+		"XRPUSDT":  {Action: "exit", Confidence: 85, Reasoning: "major bullish catalyst"},
+		"LINKUSDT": {Action: "exit", Confidence: 70, Reasoning: "unverified rumor"},
+		"LTCUSDT":  {Action: "hold", Confidence: 70, Reasoning: "clean"},
+		"UNIUSDT":  {Action: "mystery", Confidence: 60, Reasoning: "unrecognized"},
+		"JOEUSDT":  {Action: "caution", Confidence: 90, Reasoning: "funding 100th pct, L/S 1.60 -> 1.85"},
+		"ETHUSDT":  {Action: "reject", Confidence: 95, Reasoning: "do not add to long"},
+		"SOLUSDT":  {Action: "caution", Confidence: 85, Reasoning: "short squeeze risk"},
+		"AVAXUSDT": {Action: "reject", Confidence: 90, Reasoning: "avoid shorting"},
+		"ADAUSDT":  {Action: "approve", Confidence: 75, Reasoning: "looks fine"},
+		"DOTUSDT":  {Action: "reduce", Confidence: 80, Reasoning: "unknown action"},
+	}
+
+	cfg := store.DailyTrendConfig{ATRDays: 3, ATRMultiple: 3.0, ShortATRMultiple: 2.5, BreakevenR: -1}
+	var logs []string
+	logf := func(f string, args ...interface{}) { logs = append(logs, fmt.Sprintf(f, args...)) }
+	rec := &store.DecisionRecord{}
+	barFn := func(sym string) ([]market.Kline, error) {
+		if sym == "SOLUSDT" || sym == "AVAXUSDT" {
+			return shortBars, nil
+		}
+		return joeBars, nil
+	}
+
+	kept, weights := at.applyWeightedReviewVerdicts(cands, positions, verdicts, barFn, cfg, logf, rec)
+
+	// Candidates: XRPUSDT vetoed (0.0x), BNBUSDT/LINKUSDT at 0.5x, LTCUSDT/UNIUSDT at 1.0x.
+	if len(kept) != 4 {
+		t.Fatalf("kept = %+v, want 4 candidates (only XRPUSDT dropped)", kept)
+	}
+	if weights["BNBUSDT"] != 0.5 || weights["LINKUSDT"] != 0.5 || weights["LTCUSDT"] != 1.0 || weights["UNIUSDT"] != 1.0 {
+		t.Fatalf("unexpected candidate weights: %+v", weights)
+	}
+	if _, droppedFound := weights["XRPUSDT"]; droppedFound {
+		t.Fatalf("vetoed XRPUSDT should not have a weight entry: %+v", weights)
+	}
+
+	// Open positions: caution & reject MUST tighten stops (never market-close!).
+	if len(mock.closeLongCalls) != 0 || len(mock.closeShortCalls) != 0 {
+		t.Fatalf("caution/reject on open positions must NEVER market close: closeLong=%+v closeShort=%+v",
+			mock.closeLongCalls, mock.closeShortCalls)
+	}
+	if len(mock.setStopCalls) != 4 {
+		t.Fatalf("expected 4 tightened stops (JOE, ETH, SOL, AVAX), got %+v", mock.setStopCalls)
+	}
+	stopsBySym := map[string]fakeStopCall{}
+	for _, sc := range mock.setStopCalls {
+		stopsBySym[sc.symbol] = sc
+	}
+	for _, sym := range []string{"JOEUSDT", "ETHUSDT"} {
+		sc, ok := stopsBySym[sym]
+		if !ok || sc.positionSide != "LONG" || math.Abs(sc.stopPrice-wantJoeStop) > 1e-6 {
+			t.Fatalf("%s tightened LONG stop = %+v, want %.5f", sym, sc, wantJoeStop)
+		}
+	}
+	for _, sym := range []string{"SOLUSDT", "AVAXUSDT"} {
+		sc, ok := stopsBySym[sym]
+		if !ok || sc.positionSide != "SHORT" || math.Abs(sc.stopPrice-wantShortStop) > 1e-6 {
+			t.Fatalf("%s tightened SHORT stop = %+v, want %.5f", sym, sc, wantShortStop)
+		}
+	}
+	if _, ok := stopsBySym["ADAUSDT"]; ok {
+		t.Fatalf("approve on open position must not tighten stop: %+v", stopsBySym["ADAUSDT"])
+	}
+	if _, ok := stopsBySym["DOTUSDT"]; ok {
+		t.Fatalf("unknown verdict on open position must not tighten stop: %+v", stopsBySym["DOTUSDT"])
+	}
+
+	joinedLogs := strings.Join(logs, "\n")
+	for _, want := range []string{
+		`BNBUSDT short: WARNING AI weighted review mapped candidate verdict "tighten" -> "caution"`,
+		`XRPUSDT short: WARNING AI weighted review mapped candidate verdict "exit" -> "reject"`,
+		`LINKUSDT short: WARNING AI weighted review mapped candidate verdict "exit" -> "reject"`,
+		`LINKUSDT short: AI exit (70% < 80%) downgraded to 0.50x caution weight`,
+		`LTCUSDT long: WARNING AI weighted review mapped candidate verdict "hold" -> "approve"`,
+		`UNIUSDT long: WARNING AI weighted review unrecognized candidate verdict "mystery"`,
+		`JOEUSDT long: WARNING AI weighted review mapped position verdict "caution" -> "tighten"`,
+		`ETHUSDT long: WARNING AI weighted review mapped position verdict "reject" -> "tighten"`,
+		`SOLUSDT short: WARNING AI weighted review mapped position verdict "caution" -> "tighten"`,
+		`AVAXUSDT short: WARNING AI weighted review mapped position verdict "reject" -> "tighten"`,
+		`ADAUSDT long: WARNING AI weighted review mapped position verdict "approve" -> "hold"`,
+		`DOTUSDT long: WARNING AI weighted review unrecognized position verdict "reduce"`,
+	} {
+		if !strings.Contains(joinedLogs, want) {
+			t.Errorf("weighted review logs missing %q\n---\n%s", want, joinedLogs)
+		}
+	}
+}
